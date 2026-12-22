@@ -66,14 +66,16 @@ def regex(text):
 def policy(commands, reads, writes, root):
     """The admin-tier policy (TOML) from grants(): deny all, then allow the brief's commands and files."""
     def files(paths, folders):
-        alts = [regex(p) + ("/[^\"]*" if p in folders else "") for p in paths]
-        return f"'\\x00\"file_path\":\"({regex(str(root))}/)?({'|'.join(alts)})\"'"
+        root_re = regex(json.dumps(str(root), ensure_ascii=False)[1:-1])
+        alts = [regex(json.dumps(p, ensure_ascii=False)[1:-1]) + ("/[^\"]*" if p in folders else "") for p in paths]
+        return json.dumps(f'\\x00"file_path":"({root_re}/)?({"|".join(alts)})"', ensure_ascii=False)
     rules = ['[[rule]]\ntoolName = "*"\ndecision = "deny"\npriority = 0\n']
     if commands:
         prefixes = json.dumps([" ".join(c) for c in commands])
         rules.append(f'[[rule]]\ntoolName = "run_shell_command"\ncommandPrefix = {prefixes}\n'
                      'decision = "allow"\npriority = 100\n')
-    rules.append('[[rule]]\ntoolName = "run_shell_command"\nargsPattern = \'"is_background":true\'\n'
+    bg_pat = json.dumps(r'\x00"is_background":true')
+    rules.append(f'[[rule]]\ntoolName = "run_shell_command"\nargsPattern = {bg_pat}\n'
                  'decision = "deny"\npriority = 900\n')
     if reads or writes:   # what the agent may write, it may read again
         folders = {p for p in reads if (root / p).is_dir() or "." not in Path(p).name} | set(writes)
@@ -82,7 +84,8 @@ def policy(commands, reads, writes, root):
     if writes:
         rules.append(f'[[rule]]\ntoolName = ["write_file", "replace"]\nargsPattern = {files(writes, set(writes))}\n'
                      'decision = "allow"\npriority = 100\n')
-    rules.append('[[rule]]\ntoolName = ["read_file", "write_file", "replace"]\nargsPattern = \'\\.\\.\'\n'
+    dotdot_pat = json.dumps(r'\x00"file_path":"(?:[^"\\]|\\.)*\.\.')
+    rules.append(f'[[rule]]\ntoolName = ["read_file", "write_file", "replace"]\nargsPattern = {dotdot_pat}\n'
                  'decision = "deny"\npriority = 900\n')
     return "\n".join(rules)
 
@@ -115,16 +118,20 @@ def summary(events, model, stopped, code, errors, seconds):
         elif kind == "message" and e.get("role") == "assistant":
             text.append(str(e.get("content") or ""))
         elif kind == "error":
-            failure = str(e.get("message") or (e.get("error") or {}).get("message") or "") or failure
+            err = e.get("error")
+            msg = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")
+            failure = str(e.get("message") or msg or "") or failure
         elif kind == "result":
             status = e.get("status")
-            err = e.get("error") if isinstance(e.get("error"), dict) else {}
-            failure = str(err.get("message") or "") or failure
+            err = e.get("error")
+            msg = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")
+            failure = str(msg or "") or failure
             stats = e.get("stats") if isinstance(e.get("stats"), dict) else {}
             for mine, theirs in (("input_tokens", "input"), ("cache_read_input_tokens", "cached"),
                                  ("output_tokens", "output_tokens")):
-                if isinstance(stats.get(theirs), int):
-                    usage[mine] = stats[theirs]
+                val = stats.get(theirs)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    usage[mine] = val
     if stopped or code == 53:   # 53: Gemini CLI's own turn limit
         subtype = "error_max_turns"
     elif status == "success" and code == 0 and not failure:
