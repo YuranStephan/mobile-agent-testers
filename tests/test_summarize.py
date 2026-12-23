@@ -151,6 +151,42 @@ class Summary(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(summarize.group_with_claude(self.findings))
 
+    def test_claude_event_list_and_prose_braces_are_parsed(self):
+        answer = {"groups": [
+            {"title": "Placeholder {username} cut", "class": "layout and text size", "ids": [1, 4]},
+            {"title": "Icon buttons with no name", "class": "accessibility", "ids": [2, 3]},
+        ]}
+        result_text = (
+            "Grouped reports about {username} and {\"meta\": 1}:\n"
+            + json.dumps(answer)
+            + "\nTrailing note with {braces} and {\"ignored\": true}."
+        )
+        events = [
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "message": {"content": []}},
+            {"type": "result", "subtype": "success", "is_error": False, "result": result_text},
+        ]
+        reply = mock.Mock(stdout=json.dumps(events))
+        with mock.patch.dict(os.environ, {"SUMMARY_GROUPING": "1"}), \
+                mock.patch.object(summarize.shutil, "which", return_value="/usr/bin/claude"), \
+                mock.patch.object(summarize.subprocess, "run", return_value=reply), \
+                contextlib.redirect_stderr(io.StringIO()):
+            groups = summarize.group_with_claude(self.findings)
+        self.assertIsNotNone(groups)
+        self.assertEqual(groups[0], {"title": "Placeholder {username} cut", "class": "layout and text size", "ids": [1, 4]})
+        self.assertEqual(groups[1], {"title": "Icon buttons with no name", "class": "accessibility", "ids": [2, 3]})
+        self.assertEqual([g["ids"] for g in groups[2:]], [[5]])
+
+    def test_claude_is_error_result_is_rejected(self):
+        payload = {"type": "result", "is_error": True, "result": json.dumps({"groups": [{"title": "x", "class": "crash", "ids": [1, 2]}]})}
+        for raw in (payload, [{"type": "system"}], {"type": "result", "result": None}):
+            with self.subTest(raw=raw), \
+                    mock.patch.dict(os.environ, {"SUMMARY_GROUPING": "1"}), \
+                    mock.patch.object(summarize.shutil, "which", return_value="/usr/bin/claude"), \
+                    mock.patch.object(summarize.subprocess, "run", return_value=mock.Mock(stdout=json.dumps(raw))), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(summarize.group_with_claude(self.findings))
+
     def test_command_line(self):
         out = subprocess.run([sys.executable, str(ROOT / "scripts/summarize.py"), self.tmp.name],
                              env=dict(os.environ, SUMMARY_GROUPING="0"), capture_output=True, text=True)
