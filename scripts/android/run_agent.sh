@@ -97,6 +97,10 @@ if [ -n "${REPLAY_TRACES:-}" ]; then
   python3 scripts/run_facts.py "results/$PERSONA" --persona "$PERSONA" --platform android --app-id "$APP_ID"
   exit $?
 fi
+# Optional pre-run positioning (docs/fixtures.md): skipped when map=robot runs with no model
+if [ "${MAP:-none}" != robot ] && [ -f scripts/setup_stage.sh ]; then
+  ECR_REAL_ADB="$(command -v adb)" bash scripts/setup_stage.sh android || exit 1
+fi
 # 4. Optional screen recording, kept in results/ (encrypted like the rest)
 REC=""
 if [ "${RECORD_VIDEO:-false}" = true ]; then

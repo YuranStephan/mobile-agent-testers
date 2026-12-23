@@ -1,14 +1,16 @@
 """Puts the phone in the state your app needs before a tester opens it: permissions, files, a deep
-link, a text message, an iOS push.
+link, a text message, an iOS push, and an optional pre-run setup brief.
 
 Usage:
   python3 scripts/fixtures.py check                                        every fixtures/*.json is valid
   python3 scripts/fixtures.py state --app-id ID --platform android|ios     before the app opens
   python3 scripts/fixtures.py start --app-id ID --platform android|ios     right after it opened
+  python3 scripts/fixtures.py setup-brief --app-id ID [--brief PATH]       the setup brief to run, if any
 
 The file is the first fixtures/*.json whose app_id is this app's (docs/fixtures.md):
 {
   "app_id": ["com.example.app"],
+  "setup_brief": "briefs/sign_in.md",
   "android": {
     "permissions": ["android.permission.POST_NOTIFICATIONS"],
     "appops": {"MANAGE_EXTERNAL_STORAGE": "allow"},
@@ -41,6 +43,7 @@ APP_ID = re.compile(r"[A-Za-z0-9._-]{1,200}")
 WORD = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,150}")
 MODES = ("allow", "deny", "ignore", "default")
 PHONE_PATH = re.compile(r"/sdcard/[A-Za-z0-9 _./-]{1,200}")
+BRIEF_PATH = re.compile(r"briefs/[A-Za-z0-9_./-]{1,180}\.md")
 NUMBER = re.compile(r"\+?[0-9]{3,15}")
 URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[^\s'\"\\`$<>]{1,2000}")
 KEYS = {"android": {"permissions", "appops", "files", "start_url", "sms"}, "ios": {"permissions", "start_url", "push"}}
@@ -74,15 +77,31 @@ def _source(folder, name):
     return path
 
 
-def parse(data, folder):
-    """The fixture, checked: {"apps": [...], "android": {...}, "ios": {...}}. Raises Invalid."""
+def brief_path(name, root=ROOT):
+    """A regular brief file under briefs/, plain path, reached through no link."""
+    _need(isinstance(name, str) and BRIEF_PATH.fullmatch(name) and ".." not in Path(name).parts,
+          "setup_brief must be a plain path like briefs/<name>.md")
+    path = Path(root)
+    for part in Path(name).parts:
+        path = path / part
+        _need(not path.is_symlink(), "setup_brief goes through a link")
+    try:
+        _need(stat.S_ISREG(path.lstat().st_mode), "setup_brief is not a file")
+    except OSError:
+        raise Invalid("setup_brief is missing in briefs/") from None
+    return "/".join(Path(name).parts)
+
+
+def parse(data, folder, root=ROOT):
+    """The fixture, checked: {"apps": [...], "setup_brief": ..., "android": {...}, "ios": {...}}. Raises Invalid."""
     _need(isinstance(data, dict), "the file must hold a JSON object")
-    unknown = sorted(set(data) - {"app_id", "android", "ios"})
-    _need(not unknown, "unknown entry at the top: only app_id, android and ios")
+    unknown = sorted(set(data) - {"app_id", "setup_brief", "android", "ios"})
+    _need(not unknown, "unknown entry at the top: only app_id, setup_brief, android and ios")
     apps = data.get("app_id")
     apps = [apps] if isinstance(apps, str) else apps
     _need(isinstance(apps, list) and apps and all(isinstance(a, str) and APP_ID.fullmatch(a) for a in apps), "app_id must be an app id or a list of them")
-    out = {"apps": apps}
+    setup = data.get("setup_brief")
+    out = {"apps": apps, "setup_brief": brief_path(setup, root) if setup is not None else None}
     for platform, known in KEYS.items():
         part = data.get(platform, {})
         _need(isinstance(part, dict), f"{platform} must be an object")
@@ -116,20 +135,20 @@ def parse(data, folder):
     return out
 
 
-def load(path):
+def load(path, root=ROOT):
     path = Path(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise Invalid("not readable as JSON") from None
-    return parse(data, path.parent)
+    return parse(data, path.parent, root)
 
 
-def find(app_id, folder=None):
+def find(app_id, folder=None, root=ROOT):
     """The fixture of this app, or None. Raises Invalid when a file of the folder is not valid."""
     for path in sorted(Path(folder or os.environ.get("FIXTURES_DIR") or ROOT / "fixtures").glob("*.json")):
         try:
-            fixture = load(path)
+            fixture = load(path, root)
         except Invalid as problem:
             raise Invalid(f"{path.name}: {problem}") from None
         if app_id in fixture["apps"]:
@@ -186,16 +205,25 @@ def run_tool(command, env=None):
         return 1, ""
 
 
-def main(argv=None, run=run_tool):
+def main(argv=None, run=run_tool, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("stage", choices=("check", "state", "start"))
+    parser.add_argument("stage", choices=("check", "state", "start", "setup-brief"))
     parser.add_argument("--app-id", default="")
     parser.add_argument("--platform", choices=("android", "ios"), default="android")
     parser.add_argument("--folder")
+    parser.add_argument("--brief", default="")
     args = parser.parse_args(argv)
     try:
-        fixture = find(args.app_id, args.folder)
+        if args.stage == "setup-brief" and args.brief:
+            if args.brief != "none":
+                print(brief_path(args.brief, root))
+            return 0
+        fixture = find(args.app_id, args.folder, root)
         if args.stage == "check" or not fixture:
+            return 0
+        if args.stage == "setup-brief":
+            if fixture.get("setup_brief"):
+                print(fixture["setup_brief"])
             return 0
         with tempfile.TemporaryDirectory() as payloads:
             commands = (android_commands(fixture, args.app_id, args.stage) if args.platform == "android"

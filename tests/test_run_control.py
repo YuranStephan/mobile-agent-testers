@@ -261,9 +261,23 @@ class Fixtures(Folder):
             code, ran, said = self.main("state")
             self.assertEqual((code, ran), (1, []), android)
             self.assertIn("::error title=fixtures::app.json", said)
-        for data in ([], {"app_id": ""}, {"app_id": APP, "web": {}}, {"app_id": APP, "ios": {"push": [{}]}}):
+        for data in ([], {"app_id": ""}, {"app_id": APP, "web": {}}, {"app_id": APP, "ios": {"push": [{}]}},
+                     {"app_id": APP, "setup_brief": "../AGENT_BRIEF.md"}, {"app_id": APP, "setup_brief": "AGENT_BRIEF.md"},
+                     {"app_id": APP, "setup_brief": "briefs/missing_file.md"}, {"app_id": APP, "setup_brief": "briefs/bad name.md"}):
             self.save(data)
             self.assertEqual(self.main("check")[0], 1, data)
+
+    def test_setup_brief_lookup_and_symlink_rejection(self):
+        self.save(dict(self.GOOD, setup_brief="briefs/sign_in.md"))
+        self.assertEqual(self.main("setup-brief"), (0, [], "briefs/sign_in.md\n"))
+        self.assertEqual(self.main("setup-brief", "--brief", "none"), (0, [], ""))
+        fake_root = self.dir / "repo"
+        (fake_root / "briefs").mkdir(parents=True)
+        (fake_root / "briefs" / "real.md").write_text("# ok\n", encoding="utf-8")
+        (fake_root / "briefs" / "linked.md").symlink_to(fake_root / "briefs" / "real.md")
+        self.assertEqual(fixtures.brief_path("briefs/real.md", fake_root), "briefs/real.md")
+        with self.assertRaises(fixtures.Invalid):
+            fixtures.brief_path("briefs/linked.md", fake_root)
 
     def test_the_state_is_put_back_before_a_replay(self):
         self.save({"app_id": APP, "android": {"permissions": ["android.permission.CAMERA"]}})

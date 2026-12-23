@@ -115,8 +115,13 @@ jobs:
           [ "$KEY" != "$TEMPLATE_KEY" ] || [ "$GITHUB_REPOSITORY" = pierridotite/mobile-agent-testers ] || { echo "::error::results_public.pem is still the template's key: run ./setup.sh, which creates your key and commits it"; exit 1; }
       # Before any build: a typing error in FAIL_ON or fixtures/ must not cost a run
       - name: Check FAIL_ON and fixtures/
-        env: { FAIL_ON: "${{ vars.FAIL_ON }}" }
-        run: python3 scripts/run_facts.py --check "$FAIL_ON" && python3 scripts/fixtures.py check
+        env:
+          FAIL_ON: "${{ vars.FAIL_ON }}"
+          SETUP_BRIEF: "${{ vars.SETUP_BRIEF }}"
+        run: |
+          python3 scripts/run_facts.py --check "$FAIL_ON"
+          python3 scripts/fixtures.py check
+          python3 scripts/fixtures.py setup-brief --brief "$SETUP_BRIEF" >/dev/null
       - id: m
         env:
           A: ${{ inputs.android_personas }}
@@ -372,6 +377,8 @@ jobs:
           MAX_BUDGET_USD: ${{ vars.MAX_BUDGET_USD }}
           LOOP_LIMIT: ${{ vars.LOOP_LIMIT }}
           FAIL_ON: ${{ vars.FAIL_ON }}
+          SETUP_BRIEF: ${{ vars.SETUP_BRIEF }}
+          START_AT: ${{ vars.START_AT }}
           TEST_ACCOUNT: ${{ inputs.replay_traces == '' && secrets.TEST_ACCOUNT || '' }}
           RECORD_VIDEO: ${{ inputs.record_video }}
           REPLAY_PATH: ${{ inputs.replay_path }}
@@ -526,6 +533,8 @@ jobs:
           MAX_BUDGET_USD: ${{ vars.MAX_BUDGET_USD }}
           LOOP_LIMIT: ${{ vars.LOOP_LIMIT }}
           FAIL_ON: ${{ vars.FAIL_ON }}
+          SETUP_BRIEF: ${{ vars.SETUP_BRIEF }}
+          START_AT: ${{ vars.START_AT }}
           TEST_ACCOUNT: ${{ secrets.TEST_ACCOUNT }}
           RECORD_VIDEO: ${{ inputs.record_video }}
         run: bash scripts/ios/run_agent.sh
