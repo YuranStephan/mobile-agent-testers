@@ -37,6 +37,7 @@ step ends the conversation on an assistant message, which Claude models refuse.
 import argparse
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -47,13 +48,17 @@ import tempfile
 import time
 from pathlib import Path
 
-from codex_agent import NOT_FOR_COMMANDS, _drain, _signal, grants
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from codex_agent import NOT_FOR_COMMANDS, _drain, _signal, grants   # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENT = "tester"
 NOT_FOR_OPENCODE = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "LLM_API_KEY",
                     "GITHUB_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "ARTIFACT_PASSPHRASE")
 REFUSED = (">", "<", "$", "`")   # redirections, variables, command substitution: see the docstring
+TRAVERSAL = ("..", "../*", "*/..", "*/../*")   # parent-directory traversal under allowed read/edit globs
 SKIP = ("ls", "mkdir")   # their paths are not checked: see the docstring
 ADB = ("shell", "exec-out", "logcat", "devices")   # they touch no file of this machine: see the docstring
 # SYSTEM_PROMPT.md names Claude Code's tools: what they are called here
@@ -81,6 +86,8 @@ def permissions(commands, reads, writes):
             rules += [{"action": action, "resource": p, "effect": "allow"},
                       {"action": action, "resource": p + "/*", "effect": "allow"}]
     rules += [{"action": "shell", "resource": f"*{c}*", "effect": "deny"} for c in REFUSED]
+    for action in ("read", "edit"):
+        rules += [{"action": action, "resource": pattern, "effect": "deny"} for pattern in TRAVERSAL]
     return rules
 
 
@@ -117,12 +124,25 @@ def summary(events, model, stopped, code, errors, seconds):
                             ("cache_creation_input_tokens", cache.get("write"))):
                 if isinstance(n, int) and not isinstance(n, bool):
                     usage[mine] += n
-            if isinstance(part.get("cost"), (int, float)) and not isinstance(part.get("cost"), bool):
-                cost += part["cost"]
+            step_cost = part.get("cost")
+            if isinstance(step_cost, (int, float)) and not isinstance(step_cost, bool) and math.isfinite(step_cost):
+                cost += step_cost
         elif kind == "error":
-            err = e.get("error") if isinstance(e.get("error"), dict) else {}
-            status = f", HTTP {err['status']}" if isinstance(err.get("status"), int) else ""
-            failure = f"OpenCode error {err.get('type') or 'unknown'}{status}: {err.get('message') or ''}"
+            raw_err = e.get("error")
+            err = raw_err if isinstance(raw_err, dict) else {}
+            raw_status = err.get("status")
+            status = (
+                f", HTTP {raw_status}"
+                if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                else ""
+            )
+            msg = err.get("message")
+            if not msg:
+                msg = (
+                    raw_err if isinstance(raw_err, str)
+                    else (e.get("message") if isinstance(e.get("message"), str) else "")
+                )
+            failure = f"OpenCode error {err.get('type') or 'unknown'}{status}: {msg}"
     if not failure and not turns and not last:
         failure = errors[-2000:] or "OpenCode ended with no command and no answer"
     finished = any(e.get("type") == "step_finish" for e in events)

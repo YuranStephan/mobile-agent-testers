@@ -129,8 +129,11 @@ class OpenCodeAgent(unittest.TestCase):
         # the refusals come after every allow rule, so none can lift them
         last_allow = max(i for i, r in enumerate(rules) if r["effect"] == "allow")
         refusals = rules[last_allow + 1:]
-        self.assertTrue(all(r["effect"] == "deny" and r["action"] == "shell" for r in refusals))
-        self.assertEqual([r["resource"] for r in refusals], ["*>*", "*<*", "*$*", "*`*"])
+        self.assertTrue(all(r["effect"] == "deny" for r in refusals))
+        self.assertEqual([r["resource"] for r in refusals if r["action"] == "shell"], ["*>*", "*<*", "*$*", "*`*"])
+        for action in ("read", "edit"):
+            self.assertEqual([r["resource"] for r in refusals if r["action"] == action],
+                             ["..", "../*", "*/..", "*/../*"], action)
 
     def test_what_the_rules_let_through(self):
         rules = self.rules()
@@ -193,11 +196,22 @@ class OpenCodeAgent(unittest.TestCase):
             ("read", "AGENT_BRIEF.md", "allow"),
             ("read", "briefs/reproduce.md", "allow"),
             ("read", "results/anna/01.png", "allow"),
+            ("read", "results/anna/01..02.png", "allow"),
             ("read", ".git/config", "deny"),
             ("read", "scripts/llm_env.sh", "deny"),
+            ("read", "results/../.git/config", "deny"),
+            ("read", "briefs/../.git/config", "deny"),
+            ("read", "results/anna/../../.git/config", "deny"),
+            ("read", "results/..", "deny"),
+            ("read", "../.git/config", "deny"),
+            ("read", "..", "deny"),
             ("edit", "results/anna/report.md", "allow"),
+            ("edit", "results/anna/step..1.md", "allow"),
             ("edit", "scripts/android/screen.py", "deny"),
             ("edit", "AGENT_BRIEF.md", "deny"),
+            ("edit", "results/../scripts/android/screen.py", "deny"),
+            ("edit", "results/anna/../../AGENT_BRIEF.md", "deny"),
+            ("edit", "results/..", "deny"),
             ("webfetch", "https://example.com", "deny"),
             ("subagent", "general", "deny"),
             ("skill", "anything", "deny"),
@@ -353,6 +367,48 @@ class OpenCodeAgent(unittest.TestCase):
         scenario = "\n".join([tool(1), step(), ev("error", error={"type": "provider.api", "message": "boom"})])
         out, _ = self.run_agent(scenario, LLM_API_KEY="k")
         self.assertEqual(json.loads(out.stdout)["subtype"], "error")
+
+    def test_summary_handles_non_dict_errors_bool_status_and_non_finite_cost(self):
+        for event, expected_status, needle in (
+            ({"type": "error", "error": "API error: 401 unauthorized"}, "auth", "401 unauthorized"),
+            ({"type": "error", "message": "HTTP 429 too many requests"}, "rate_limit", "HTTP 429"),
+        ):
+            res = opencode_agent.summary([event], "openrouter/m", False, 1, "", 0.5)
+            self.assertEqual(res["subtype"], "error")
+            self.assertIn(needle, res["result"])
+            output = self.tmp / "agent-output.json"
+            output.write_text(json.dumps(res), encoding="utf-8")
+            self.assertEqual(agent_status.classify(output, self.tmp / "none.txt")[0], expected_status)
+
+        bool_status = opencode_agent.summary(
+            [{"type": "error", "error": {"type": "provider.api", "message": "boom", "status": True}}],
+            "openrouter/m", False, 1, "", 0.5,
+        )
+        self.assertNotIn("HTTP True", bool_status["result"])
+        self.assertIn("boom", bool_status["result"])
+
+        mixed_cost = opencode_agent.summary(
+            [
+                {"type": "tool_use"},
+                {"type": "step_finish", "part": {"cost": 0.25}},
+                {"type": "step_finish", "part": {"cost": float("nan")}},
+                {"type": "step_finish", "part": {"cost": float("inf")}},
+                {"type": "text", "part": {"text": "done"}},
+            ],
+            "openrouter/m", False, 0, "", 1.0,
+        )
+        self.assertEqual(mixed_cost["total_cost_usd"], 0.25)
+
+        only_bad_cost = opencode_agent.summary(
+            [{"type": "tool_use"}, {"type": "step_finish", "part": {"cost": float("inf")}}],
+            "openrouter/m", False, 0, "", 1.0,
+        )
+        self.assertNotIn("total_cost_usd", only_bad_cost)
+
+    def test_importable_from_repo_root(self):
+        out = subprocess.run([sys.executable, "-c", "import scripts.opencode_agent"], cwd=ROOT,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_opencode_that_prints_nothing(self):
         out, _ = self.run_agent("\n---\nError: Not logged in\n---\n1", LLM_API_KEY="k")
