@@ -27,6 +27,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -234,11 +235,14 @@ def ends_of(direction, x1, y1, x2, y2, width, height):
 
 COMMANDS = {"tap", "swipe", "text", "keyevent", "draganddrop", "press", "roll", "motionevent", "keycombination"}
 SOURCES = {"touchscreen", "keyboard", "mouse", "touchpad", "stylus", "dpad", "gamepad", "trackball", "joystick", "touchnavigation"}
+INPUT_TEXT = re.compile(r"^\s*input\s+(?:(?:%s|-d\s+\S+)\s+)*text\s+(.*)$" % "|".join(sorted(SOURCES)), re.S)
 
 
 def input_args(fields):
     """['shell', 'input', 'tap', '1', '2'] or ['shell', 'input tap 1 2'] -> ['tap', '1', '2'].
     A source before the command (`input touchscreen tap`) and a display (`-d 0`) are dropped."""
+    if fields[:1] != ["shell"]:
+        return []
     words = " ".join(fields[1:]).split()
     if words[:1] != ["input"]:
         return []
@@ -268,12 +272,20 @@ def launch_of(fields, app_id):
 
 def text_typed_with_adb(fields):
     """The text of `adb shell input text ...`, as the phone got it: %s is a space, quotes and backslashes are the shell's."""
+    if fields[:1] != ["shell"]:
+        return ""
     raw = " ".join(fields[1:])
-    found = re.search(r"\binput\s+(?:(?:%s)\s+)?text\s+(.*)$" % "|".join(sorted(SOURCES)), raw, re.S)
+    found = INPUT_TEXT.match(raw)
     text = found.group(1).strip() if found else ""
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
-        text = text[1:-1]
-    return re.sub(r"\\(.)", r"\1", text).replace("%s", " ")
+    if not text:
+        return ""
+    try:
+        unquoted = " ".join(shlex.split(text, comments=False, posix=True))
+    except ValueError:
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+            text = text[1:-1]
+        unquoted = re.sub(r"\\(.)", r"\1", text)
+    return unquoted.replace("%s", " ")
 
 
 def left_out(lines):
@@ -420,8 +432,12 @@ def build(log_lines, persona, app_id, now, model=None):
                         add({"kind": "hideKeyboard"})
                     else:
                         add({"kind": "pressKey", "key": KEYS[key]})
-            elif args[:1] == ["text"] and text_typed_with_adb(fields[2:]):
-                add({"kind": "inputText", "text": {"param": named(text_typed_with_adb(fields[2:]))}})   # adb adds to the field
+            elif args[:1] == ["text"]:
+                typed = text_typed_with_adb(fields[2:])
+                if typed:
+                    add({"kind": "inputText", "text": {"param": named(typed)}})   # adb adds to the field
+                else:
+                    skipped.append(line.strip())
             elif args:
                 skipped.append(line.strip())
 
