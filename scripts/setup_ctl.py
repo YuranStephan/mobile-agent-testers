@@ -47,6 +47,31 @@ def _coord(raw):
     return int(round(val))
 
 
+def _wait_seconds(raw):
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("wait duration must be a finite number") from None
+    if not math.isfinite(val):
+        raise ValueError("wait duration must be a finite number")
+    return min(max(val, 0.2), 10.0)
+
+
+def _parse_args(cmd, rest):
+    if cmd == "tap":
+        return (_coord(rest[0]), _coord(rest[1])) if len(rest) >= 2 else None
+    if cmd == "tap-type":
+        return (_coord(rest[0]), _coord(rest[1]), rest[2]) if len(rest) >= 3 else None
+    if cmd == "type":
+        return (rest[0],) if len(rest) >= 1 else None
+    if cmd == "scroll":
+        direction = rest[0] if rest else "down"
+        return (direction,) if direction in ("down", "up") else None
+    if cmd == "wait":
+        return (_wait_seconds(rest[0]) if rest else 2.0,)
+    return ()
+
+
 def _update_state(extra=None):
     """Increments the setup step counter in SETUP_STATE_FILE and merges optional status fields."""
     target = os.environ.get("SETUP_STATE_FILE")
@@ -236,58 +261,68 @@ def _android_describe(runner=subprocess.run, sleeper=time.sleep):
 
 def _android_type(text, runner=subprocess.run):
     lines = android_type.prepare_lines(text)
-    _adb_run("shell", "input", "keyevent", "KEYCODE_MOVE_END", runner=runner)
-    _adb_run("shell", "input", "keyevent", *(["67"] * 40), runner=runner)
+    for args in (("shell", "input", "keyevent", "KEYCODE_MOVE_END"),
+                 ("shell", "input", "keyevent", *(["67"] * 40))):
+        rc, _ = _adb_run(*args, runner=runner)
+        if rc != 0:
+            return rc
     for idx, line in enumerate(lines):
         if idx > 0:
-            _adb_run("shell", "input", "keyevent", "KEYCODE_ENTER", runner=runner)
+            rc, _ = _adb_run("shell", "input", "keyevent", "KEYCODE_ENTER", runner=runner)
+            if rc != 0:
+                return rc
         if line:
-            _adb_run("shell", "input", "text", android_type.quote_adb_text(line), runner=runner)
+            rc, _ = _adb_run("shell", "input", "text", android_type.quote_adb_text(line), runner=runner)
+            if rc != 0:
+                return rc
+    return 0
 
 
 def run_command(platform, cmd, rest, runner=subprocess.run, sleeper=time.sleep):
     if cmd == "done":
-        screen = rest[0] if rest else "target"
+        screen = " ".join(rest).strip() or "target"
         _update_state({"ready": True, "screen": screen})
         print("SETUP_DONE: target screen reached. Stop now.")
         return 0
     if cmd == "blocked":
-        reason = rest[0] if rest else "blocked before target screen"
+        reason = " ".join(rest).strip() or "blocked before target screen"
         _update_state({"ready": False, "reason": reason})
         print("SETUP_BLOCKED: stop now.")
         return 0
 
+    udid = os.environ.get("UDID") or "" if platform == "ios" else ""
+    if platform == "ios" and not udid:
+        print("setup_ctl: UDID is not set", file=sys.stderr)
+        return 2
+    parsed = _parse_args(cmd, rest)
+    if parsed is None:
+        return 2
+
     _update_state()
     if platform == "ios":
-        udid = os.environ.get("UDID") or ""
-        if not udid:
-            print("setup_ctl: UDID is not set", file=sys.stderr)
-            return 2
         if cmd == "tap":
-            if len(rest) < 2:
-                return 2
-            x, y = _coord(rest[0]), _coord(rest[1])
+            x, y = parsed
             _ios_axe("tap", "-x", str(x), "-y", str(y), udid=udid, runner=runner)
             sleeper(0.9)
         elif cmd == "tap-type":
-            if len(rest) < 3:
-                return 2
-            x, y, text = _coord(rest[0]), _coord(rest[1]), rest[2]
+            x, y, text = parsed
             _ios_axe("tap", "-x", str(x), "-y", str(y), udid=udid, runner=runner)
             sleeper(0.5)
             with contextlib.redirect_stdout(io.StringIO()):
-                ios_type.type_text(text, udid, run=runner)
+                rc = ios_type.type_text(text, udid, run=runner)
+            if rc != 0:
+                print("setup_ctl: failed to type text on iOS", file=sys.stderr)
+                return rc
             sleeper(0.5)
         elif cmd == "type":
-            if len(rest) < 1:
-                return 2
             with contextlib.redirect_stdout(io.StringIO()):
-                ios_type.type_text(rest[0], udid, run=runner)
+                rc = ios_type.type_text(parsed[0], udid, run=runner)
+            if rc != 0:
+                print("setup_ctl: failed to type text on iOS", file=sys.stderr)
+                return rc
             sleeper(0.5)
         elif cmd == "scroll":
-            direction = rest[0] if rest else "down"
-            if direction not in ("down", "up"):
-                return 2
+            (direction,) = parsed
             wpt, hpt, _ = _ios_describe(udid, runner=runner, sleeper=sleeper)
             cx = wpt // 2
             sy, ey = (hpt * 3 // 4, hpt // 4) if direction == "down" else (hpt // 4, hpt * 3 // 4)
@@ -308,36 +343,33 @@ def run_command(platform, cmd, rest, runner=subprocess.run, sleeper=time.sleep):
             _ios_axe("key", "40", udid=udid, runner=runner)
             sleeper(0.7)
         elif cmd == "wait":
-            secs = min(max(float(rest[0]), 0.2), 10.0) if rest else 2.0
-            sleeper(secs)
+            sleeper(parsed[0])
         wpt, hpt, lines = _ios_describe(udid, runner=runner, sleeper=sleeper)
         _print_elements("pt", wpt, hpt, lines)
         return 0
 
     # Android
     if cmd == "tap":
-        if len(rest) < 2:
-            return 2
-        x, y = _coord(rest[0]), _coord(rest[1])
+        x, y = parsed
         _adb_run("shell", "input", "tap", str(x), str(y), runner=runner)
         sleeper(0.9)
     elif cmd == "tap-type":
-        if len(rest) < 3:
-            return 2
-        x, y, text = _coord(rest[0]), _coord(rest[1]), rest[2]
+        x, y, text = parsed
         _adb_run("shell", "input", "tap", str(x), str(y), runner=runner)
         sleeper(0.5)
-        _android_type(text, runner=runner)
+        rc = _android_type(text, runner=runner)
+        if rc != 0:
+            print("setup_ctl: failed to type text on Android", file=sys.stderr)
+            return rc
         sleeper(0.5)
     elif cmd == "type":
-        if len(rest) < 1:
-            return 2
-        _android_type(rest[0], runner=runner)
+        rc = _android_type(parsed[0], runner=runner)
+        if rc != 0:
+            print("setup_ctl: failed to type text on Android", file=sys.stderr)
+            return rc
         sleeper(0.5)
     elif cmd == "scroll":
-        direction = rest[0] if rest else "down"
-        if direction not in ("down", "up"):
-            return 2
+        (direction,) = parsed
         w, h = _android_size(runner=runner)
         cx = w // 2
         sy, ey = (h * 3 // 4, h // 4) if direction == "down" else (h // 4, h * 3 // 4)
@@ -350,8 +382,7 @@ def run_command(platform, cmd, rest, runner=subprocess.run, sleeper=time.sleep):
         _adb_run("shell", "input", "keyevent", "KEYCODE_ENTER", runner=runner)
         sleeper(0.7)
     elif cmd == "wait":
-        secs = min(max(float(rest[0]), 0.2), 10.0) if rest else 2.0
-        sleeper(secs)
+        sleeper(parsed[0])
     w, h, lines = _android_describe(runner=runner, sleeper=sleeper)
     _print_elements("px", w, h, lines)
     return 0
