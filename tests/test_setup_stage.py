@@ -133,6 +133,77 @@ class SetupController(unittest.TestCase):
         code, _, err = self.run_ctl("--platform", "ios", "inspect", runner=noop, env={"UDID": ""})
         self.assertEqual(code, 2)
         self.assertIn("UDID", err)
+        self.assertFalse(self.state_file.exists())
+
+    def test_invalid_wait_and_args_reject_without_updating_state(self):
+        slept = []
+        noop = lambda *_a, **_k: mock.Mock(returncode=0, stdout="[]", stderr="")  # noqa: E731
+        full_env = dict(os.environ, RUNNER_TEMP=str(self.dir), SETUP_STATE_FILE=str(self.state_file), UDID="SIM-1")
+        for argv, expected_err in (
+            (["--platform", "android", "wait", "nan"], "finite number"),
+            (["--platform", "android", "wait", "inf"], "finite number"),
+            (["--platform", "ios", "wait", "--", "-inf"], "finite number"),
+            (["--platform", "android", "wait", "soon"], "finite number"),
+            (["--platform", "android", "tap", "100"], ""),
+            (["--platform", "android", "scroll", "sideways"], ""),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, full_env, clear=False), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = setup_ctl.main(argv, runner=noop, sleeper=slept.append)
+            self.assertEqual(code, 2, argv)
+            if expected_err:
+                self.assertIn(expected_err, err.getvalue(), argv)
+        self.assertEqual(slept, [])
+        self.assertFalse(self.state_file.exists())
+
+    def test_type_failures_propagate_non_zero_exit_code(self):
+        def failing_ios(cmd, **_kwargs):
+            if cmd[:2] == ["axe", "describe-ui"]:
+                return mock.Mock(returncode=0, stdout=IOS_TREE, stderr="")
+            if cmd[:2] == ["axe", "tap"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="simctl/axe failed")
+
+        for argv in (
+            ("--platform", "ios", "type", "hello"),
+            ("--platform", "ios", "tap-type", "195", "184", "hello"),
+        ):
+            code, out, err = self.run_ctl(*argv, runner=failing_ios)
+            self.assertEqual(code, 1, argv)
+            self.assertNotIn("UI (", out)
+            self.assertIn("failed to type", err)
+
+        def failing_android(cmd, **_kwargs):
+            if cmd[1:4] == ["shell", "input", "text"]:
+                return mock.Mock(returncode=1, stdout="", stderr="input failed")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        for argv in (
+            ("--platform", "android", "type", "hello"),
+            ("--platform", "android", "tap-type", "540", "360", "hello"),
+        ):
+            code, out, err = self.run_ctl(*argv, runner=failing_android)
+            self.assertEqual(code, 1, argv)
+            self.assertNotIn("UI (", out)
+            self.assertIn("failed to type", err)
+
+    def test_done_and_blocked_join_multiword_arguments(self):
+        noop = lambda *_a, **_k: mock.Mock(returncode=0, stdout="", stderr="")  # noqa: E731
+        code, _, _ = self.run_ctl("--platform", "android", "done", "Home", "screen", runner=noop)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["screen"], "Home screen")
+
+        code, _, _ = self.run_ctl("--platform", "ios", "blocked", "OTP", "dialog", "froze", runner=noop)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["reason"], "OTP dialog froze")
+
+        code, _, _ = self.run_ctl("--platform", "android", "done", "   ", runner=noop)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["screen"], "target")
+
+        code, _, _ = self.run_ctl("--platform", "ios", "blocked", "", runner=noop)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["reason"], "blocked before target screen")
 
     def test_large_lists_keep_interactive_controls_first(self):
         many = [{"type": "StaticText", "AXLabel": f"Row {i}", "frame": {"x": 10, "y": 10 + i * 5, "width": 200, "height": 12}} for i in range(90)]
