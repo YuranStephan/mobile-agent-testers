@@ -4,6 +4,7 @@ and Playwright installed) the browser itself on small local pages, one iPhone (W
 import functools
 import http.server
 import importlib.util
+import io
 import json
 import os
 import re
@@ -162,6 +163,12 @@ class BlockedHosts(unittest.TestCase):
         self.assertTrue(browser.host_blocked("https://www.shop.example./dp/1", ["shop.example"]))
         self.assertTrue(browser.host_blocked("https://shop.example/dp/1", ["shop.example."]))
 
+    def test_empty_hosts_and_empty_patterns_never_match(self):
+        self.assertFalse(browser.host_blocked("about:blank", [""]))
+        self.assertFalse(browser.host_blocked("data:text/html,hi", ["."]))
+        self.assertFalse(browser.host_blocked("https:///path", [""]))
+        self.assertFalse(browser.host_blocked("https://shop.example/dp/1", ["", ".", "   "]))
+
 
 class Gestures(unittest.TestCase):
     def test_unknown_gesture_stops_before_the_browser(self):
@@ -183,6 +190,104 @@ class Gestures(unittest.TestCase):
     def test_positions_must_be_numbers(self):
         with self.assertRaises(SystemExit):
             browser.numbers(["10", "x"])
+
+    def test_positions_reject_non_finite_booleans_and_missing_coords(self):
+        for bad in (["nan", "10"], ["10", "inf"], ["-inf", "0"], [True, 10], [None, 10]):
+            with self.assertRaises(SystemExit):
+                browser.numbers(bad)
+        with self.assertRaisesRegex(SystemExit, "expected 2 positions"):
+            browser.numbers(["10"], 2)
+        with self.assertRaisesRegex(SystemExit, "expected 4 positions"):
+            browser.numbers(["10", "20"], 4)
+
+
+class BrowserValidation(unittest.TestCase):
+    def make_browser(self, home="www.example.com", hosts=()):
+        b = object.__new__(browser.Browser)
+        b.engine = "webkit"
+        b.home = home
+        b.hosts = list(hosts)
+        b.events = {}
+        b.blocked_link = False
+        page = mock.Mock()
+        b.pages = [page]
+        return b, page
+
+    def post(self, b, body, key="secret", content_length=None, done=None):
+        done = [] if done is None else done
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        cls = browser.handler(b, "secret", done)
+        h = object.__new__(cls)
+        h.headers = {"X-Browser-Key": key}
+        if content_length is None:
+            h.headers["Content-Length"] = str(len(raw))
+        elif content_length is not False:
+            h.headers["Content-Length"] = str(content_length)
+        h.rfile = io.BytesIO(raw)
+        h.wfile = io.BytesIO()
+        status = []
+        h.send_response = lambda code: status.append(code)
+        h.send_header = lambda k, v: None
+        h.end_headers = lambda: None
+        h.send_error = lambda code, *a: status.append(code)
+        h.do_POST()
+        out = json.loads(h.wfile.getvalue().decode("utf-8")) if h.wfile.getvalue() else None
+        return status[0], out, done
+
+    def test_cmd_url_blocks_blocked_hosts_and_invalid_targets(self):
+        b, page = self.make_browser(home="www.example.com", hosts=["checkout.example.com"])
+        out = b.cmd_url(["https://checkout.example.com/pay"])
+        self.assertIn("blocked host", out["error"])
+        page.goto.assert_not_called()
+
+        for bad in ([], [123], ["https:///no-host"], ["javascript:alert(1)"]):
+            out = b.cmd_url(bad)
+            self.assertIn("http or https", out["error"])
+        page.goto.assert_not_called()
+
+        empty_home, empty_page = self.make_browser(home="www.")
+        out = empty_home.cmd_url(["https://example.com/"])
+        self.assertIn("error", out)
+        empty_page.goto.assert_not_called()
+
+        self.assertIsNone(b.cmd_url(["https://app.example.com/home"]))
+        page.goto.assert_called_once_with("https://app.example.com/home", wait_until="domcontentloaded", timeout=30000)
+
+    def test_command_arg_validation(self):
+        b, page = self.make_browser()
+        self.assertIn("error", b.cmd_screen([123]))
+        with self.assertRaisesRegex(SystemExit, "expected 2 positions"):
+            b.cmd_tap(["100"])
+        with self.assertRaisesRegex(SystemExit, "expected 4 positions"):
+            b.cmd_swipe(["1", "2"])
+        self.assertIn("error", b.cmd_choose(["10", "20", 99]))
+        self.assertIn("error", b.do("tap", "10"))
+        self.assertIn("error", b.do(123, []))
+        page.touchscreen.tap.assert_not_called()
+
+    def test_handler_rejects_malformed_requests_and_bad_content_length(self):
+        b, page = self.make_browser()
+        code, out, _ = self.post(b, json.dumps({"do": "tap", "args": "10"}))
+        self.assertEqual(code, 200)
+        self.assertIn("args", out["error"])
+        page.touchscreen.tap.assert_not_called()
+
+        for payload in ("[]", json.dumps({"do": 123})):
+            code, out, _ = self.post(b, payload)
+            self.assertEqual(code, 200)
+            self.assertIn("error", out)
+
+        for bad_len in (False, "-1", "abc", str(browser.MAX_BODY + 1)):
+            code, out, _ = self.post(b, "{}", content_length=bad_len)
+            self.assertEqual(code, 200)
+            self.assertIn("Content-Length", out["error"])
+
+        code, out, done = self.post(b, json.dumps({"do": "tap", "args": ["10", "20"]}))
+        self.assertEqual((code, out, done), (200, {"ok": True}, []))
+        page.touchscreen.tap.assert_called_once_with(10.0, 20.0)
+
+        code, out, done = self.post(b, json.dumps({"do": "stop"}))
+        self.assertEqual((code, out, done), (200, {"ok": True}, [True]))
 
 
 class KeyFile(unittest.TestCase):
