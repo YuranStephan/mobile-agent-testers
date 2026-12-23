@@ -342,6 +342,88 @@ class Helpers(unittest.TestCase):
             self.assertIsNone(cost2["tokens_in"])
             self.assertIsNone(cost2["tokens_out"])
 
+    def test_ask_agent_parses_event_list_with_stderr_preamble_and_trailing_warning(self):
+        events = [
+            {"type": "system", "subtype": "init"},
+            {"type": "result", "result": GOOD, "total_cost_usd": 0.0456, "num_turns": 3, "duration_ms": 1200,
+             "usage": {"input_tokens": 11, "output_tokens": 22}, "modelUsage": {"claude-sonnet-5-5": {}}},
+        ]
+        printed = (
+            "(node:12) Warning: [experimental] {flag} deprecated\n"
+            + json.dumps(events)
+            + '\nWarning: {"telemetry": false}\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proposal, cost = repair.ask_agent("prompt", {}, lambda *a: (0, printed), Path(tmp))
+            self.assertEqual(proposal, json.loads(GOOD))
+            self.assertEqual(cost["price_usd"], 0.0456)
+            self.assertEqual(cost["turns"], 3)
+            self.assertEqual(cost["tokens_out"], 22)
+
+    def test_ask_agent_parses_object_with_braced_preamble_and_trailing_text(self):
+        payload = {"type": "result", "result": GOOD, "total_cost_usd": 0.03, "num_turns": 2}
+        printed = "(node:99) Warning: {deprecated}\n" + json.dumps(payload) + "\nWarning: cleanup failed\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proposal, cost = repair.ask_agent("prompt", {}, lambda *a: (0, printed), Path(tmp))
+            self.assertEqual(proposal, json.loads(GOOD))
+            self.assertEqual(cost["price_usd"], 0.03)
+            self.assertEqual(cost["turns"], 2)
+
+    def test_ask_agent_ignores_proposal_when_is_error_true(self):
+        payload = {
+            "type": "result",
+            "is_error": True,
+            "result": f"API error: {GOOD}",
+            "total_cost_usd": 0.01,
+            "num_turns": 1,
+            "usage": {"output_tokens": 5},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            proposal, cost = repair.ask_agent("prompt", {}, lambda *a: (1, json.dumps(payload)), Path(tmp))
+            self.assertIsNone(proposal)
+            self.assertIn("error", cost)
+            self.assertEqual(cost["price_usd"], 0.01)
+            self.assertEqual(cost["turns"], 1)
+            self.assertEqual(cost["tokens_out"], 5)
+
+    def test_repair_trace_handles_non_dict_divergence_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace_path = root / "first.trace.json"
+            trace_path.write_text(json.dumps(base.TRACE), encoding="utf-8")
+            out = root / "out"
+
+            def fake_run(args, cwd, env, timeout):
+                if args[0] == "claude":
+                    return 0, json.dumps({"result": ""})
+                return 0, ""
+
+            public, _, _ = repair.repair_trace(
+                trace_path, root, {}, {}, out, 1, fake_run,
+                lambda p: ("fail", [None]),
+                lambda: None,
+            )
+            self.assertEqual(public["attempts"][0]["stop"], {"type": None, "stepId": None})
+            self.assertEqual(public["attempts"][0]["result"], "no_proposal")
+
+    def test_line_of_handles_non_numeric_and_non_finite_price(self):
+        for bad_price in ("bad", float("nan"), float("inf"), True):
+            with self.subTest(bad_price=bad_price):
+                entry = {
+                    "id": "trace-1",
+                    "attempts": [{
+                        "attempt": 1,
+                        "stop": {"type": "target_not_found", "stepId": "s3"},
+                        "stepId": "s3",
+                        "action": "tapOn by name",
+                        "result": "no_proposal",
+                        "cost": {"price_usd": bad_price, "turns": 1, "tokens_out": 5},
+                    }],
+                }
+                lines = repair.line_of(entry)
+                self.assertEqual(len(lines), 1)
+                self.assertIn("agent $0.0000, 1 turns, 5 tokens out", lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()
