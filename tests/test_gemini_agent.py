@@ -161,6 +161,48 @@ class Policy(unittest.TestCase):
             for p in prefixes or []:
                 self.assertNotIn(" scripts/", p)
 
+    def test_double_dots_in_content_are_allowed_while_path_traversal_stays_denied(self):
+        self.assertEqual(
+            decide(self.text, "write_file", {
+                "file_path": "results/anna/report.md",
+                "content": "Button label cut off as 'Continu...' (steps 1..3)",
+            }),
+            "allow",
+        )
+        self.assertEqual(
+            decide(self.text, "replace", {
+                "file_path": "/repo/results/anna/report.md",
+                "old_string": "Loading...",
+                "new_string": "Still loading...",
+            }),
+            "allow",
+        )
+        for name in ("read_file", "write_file", "replace"):
+            for bad in ("results/../evil.md", "/repo/results/../AGENT_BRIEF.md", 'results/anna/a"/../evil.md'):
+                self.assertEqual(decide(self.text, name, {"file_path": bad, "content": "ok"}), "deny", (name, bad))
+
+    def test_policy_stays_valid_toml_when_root_has_apostrophe(self):
+        root = Path("/Users/o'neil/mobile-agent-testers")
+        commands, reads, writes = gemini_agent.grants(ALLOWED, root, skip=(), who="t")
+        text = gemini_agent.policy(commands, reads, writes, root)
+        if sys.version_info >= (3, 11):
+            import tomllib
+            self.assertGreaterEqual(len(tomllib.loads(text)["rule"]), 5)
+        for line in text.splitlines():
+            if line.startswith("argsPattern = "):
+                raw = line.split(" = ", 1)[1]
+                self.assertTrue(raw.startswith('"'), f"expected TOML basic string, got {raw}")
+                self.assertIsInstance(json.loads(raw), str)
+        self.assertEqual(
+            decide(text, "write_file", {"file_path": f"{root}/results/anna/report.md", "content": "ok..."}),
+            "allow",
+        )
+        self.assertEqual(
+            decide(text, "write_file", {"file_path": f"{root}/results/../evil.md", "content": "ok"}),
+            "deny",
+        )
+        self.assertEqual(decide(text, "read_file", {"file_path": "/etc/passwd"}), "deny")
+
 
 class Run(unittest.TestCase):
     def go(self, scenario=FINISHED, max_turns=400, model="gemini-test", extra_env=None, key="sk-gem"):
@@ -244,6 +286,31 @@ class Run(unittest.TestCase):
         self.assertNotEqual(out.returncode, 0)
         self.assertIsNone(seen)
         self.assertIn("GEMINI_API_KEY", out.stderr)
+
+    def test_summary_handles_string_error_and_ignores_boolean_stats(self):
+        res = gemini_agent.summary(
+            [
+                {"type": "error", "error": "rate limit exceeded"},
+                {"type": "result", "status": "error", "stats": {"input": True, "cached": False, "output_tokens": 12}},
+            ],
+            "gemini-test",
+            False,
+            1,
+            "",
+            1.0,
+        )
+        self.assertEqual(res["subtype"], "error")
+        self.assertEqual(res["result"], "rate limit exceeded")
+        self.assertEqual(res["usage"], {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 12})
+        res2 = gemini_agent.summary(
+            [{"type": "result", "status": "error", "error": "quota exceeded"}],
+            "gemini-test",
+            False,
+            1,
+            "",
+            0.5,
+        )
+        self.assertEqual(res2["result"], "quota exceeded")
 
     def test_google_sign_in_file_is_copied_and_kept_fresh(self):
         tmp = tmpdir(self)
