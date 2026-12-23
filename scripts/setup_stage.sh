@@ -45,11 +45,13 @@ SETUP_TURNS="${SETUP_MAX_TURNS:-60}"
 case "$SETUP_TURNS" in ''|*[!0-9]*) SETUP_TURNS=60 ;; esac
 
 SETUP_ALLOWED="Bash(python3 scripts/setup_ctl.py:*),Read(${BRIEF_TO_RUN}),Read(briefs/**),Read(test_account.md),Write(./results/_setup/**)"
+SETUP_CMD="python3 scripts/setup_ctl.py"
+[ "${AGENT_CLI:-claude}" = claude ] || SETUP_CMD="python3 $(pwd -P)/scripts/setup_ctl.py"
 EXTRA_TARGET=""
 if [ -n "${START_AT:-}" ]; then
   EXTRA_TARGET=" Once the base target screen of the setup brief is open, continue navigating until this starting screen is open and unobstructed: ${START_AT}. Only then call done."
 fi
-SETUP_MSG="Read ${BRIEF_TO_RUN} and move the app to its target starting screen. PERSONA=${PERSONA} PLATFORM=${PLATFORM} APP_ID=${APP_ID:-}.${ACCOUNT_NOTE}${EXTRA_TARGET} Use python3 $PWD/scripts/setup_ctl.py --platform ${PLATFORM} <command> for every step."
+SETUP_MSG="Read ${BRIEF_TO_RUN} and move the app to its target starting screen. PERSONA=${PERSONA} PLATFORM=${PLATFORM} APP_ID=${APP_ID:-}.${ACCOUNT_NOTE}${EXTRA_TARGET} Use ${SETUP_CMD} --platform ${PLATFORM} <command> for every step."
 
 if [ "${AGENT_CLI:-claude}" = codex ]; then
   PROGRESS_LOG="" ECR_ACTION_LOG="" python3 scripts/codex_agent.py --model "${CODEX_MODEL:-}" --max-turns "$SETUP_TURNS" \

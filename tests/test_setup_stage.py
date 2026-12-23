@@ -152,9 +152,9 @@ class SetupStageScript(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.bin = self.dir / "bin"
         self.bin.mkdir()
-        # Minimal working tree symlinking repository scripts and briefs
-        (self.dir / "scripts").symlink_to(ROOT / "scripts")
-        (self.dir / "SYSTEM_PROMPT.md").symlink_to(ROOT / "SYSTEM_PROMPT.md")
+        import shutil
+        shutil.copytree(ROOT / "scripts", self.dir / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(ROOT / "SYSTEM_PROMPT.md", self.dir / "SYSTEM_PROMPT.md")
         (self.dir / "briefs").mkdir()
         (self.dir / "briefs" / "sign_in.md").write_text("# setup\n", encoding="utf-8")
         (self.dir / "fixtures").mkdir()
@@ -226,6 +226,51 @@ class SetupStageScript(unittest.TestCase):
         self.assertTrue((self.dir / "results" / "giulia" / "setup-blocked.png").is_file())
         saved = json.loads((self.dir / "results" / "giulia" / "setup-status.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["ready"], saved["steps"], saved["reason"]), (False, 2, "Sensitive OTP text on screen"))
+
+    def test_prompt_command_matches_claude_literal_rule_and_other_clis_full_path(self):
+        import re
+        from codex_agent import grants
+
+        (self.dir / "fixtures" / "app.json").write_text(json.dumps({"app_id": "com.example.app", "setup_brief": "briefs/sign_in.md"}), encoding="utf-8")
+        captured = self.dir / "captured.json"
+        self._exe("axe", 'printf \'[{"type":"Application","frame":{"x":0,"y":0,"width":390,"height":844},"children":[]}]\'')
+        self._exe("claude", f"""
+            python3 - "$@" <<'PY'
+import json, sys
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+allowed = args[args.index("--allowedTools") + 1]
+open({json.dumps(str(captured))}, "w", encoding="utf-8").write(json.dumps({{"prompt": prompt, "allowed": allowed}}))
+PY
+            python3 scripts/setup_ctl.py --platform ios done "Home" >/dev/null
+            printf '{{"subtype":"success","is_error":false,"num_turns":1,"result":"Ready"}}\\n'
+        """)
+        res = self._run_stage()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        seen = json.loads(captured.read_text(encoding="utf-8"))
+        bash_rules = re.findall(r"Bash\(([^)]*?):\*\)", seen["allowed"])
+        self.assertEqual(bash_rules, ["python3 scripts/setup_ctl.py"])
+        prompt_cmd = re.search(r"Use (python3 [^\n]+?) <command>", seen["prompt"]).group(1)
+        # Claude Code matches Bash(prefix:*) literally: the prompt command must start with that exact prefix
+        self.assertTrue(prompt_cmd.startswith(bash_rules[0] + " "), (prompt_cmd, bash_rules[0]))
+
+        # Non-Claude CLIs rewrite the rule through grants() to the resolved full path
+        codex_captured = self.dir / "codex_captured.json"
+        self._exe("codex", f"""
+            python3 - "$@" <<'PY'
+import json, sys
+open({json.dumps(str(codex_captured))}, "w", encoding="utf-8").write(json.dumps(sys.argv[1:]))
+PY
+            python3 {json.dumps(str((self.dir / "scripts" / "setup_ctl.py").resolve()))} --platform ios done "Home" >/dev/null
+            printf '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":2}}}}\\n'
+        """)
+        res = self._run_stage(MODEL="codex:gpt-5", OPENAI_API_KEY="sk-test")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        codex_args = json.loads(codex_captured.read_text(encoding="utf-8"))
+        codex_prompt_cmd = re.search(r"Use (python3 [^\n]+?) <command>", codex_args[-1]).group(1)
+        full_cmds, _, _ = grants(seen["allowed"], self.dir)
+        expected_prefix = " ".join(full_cmds[0])
+        self.assertTrue(codex_prompt_cmd.startswith(expected_prefix + " "), (codex_prompt_cmd, expected_prefix))
 
 
 if __name__ == "__main__":
