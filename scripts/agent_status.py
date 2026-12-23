@@ -9,7 +9,7 @@ On GitHub Actions (GITHUB_ACTIONS=true) it adds an annotation for each problem,
 shown on the run page, and one row to the job summary. Elsewhere, like in
 scripts/collect.sh, it prints one plain line.
 Usage: python3 scripts/agent_status.py <agent-output.json> <agent-errors.txt> <persona>"""
-import json, os, re, sys
+import json, math, os, re, sys
 
 # (status, regex on the agent's final message and its stderr), first match wins
 PATTERNS = [
@@ -51,30 +51,71 @@ def read(path):
         return ""
 
 
+def _result_dict(value):
+    """Extract the result dict from a decoded JSON object or event list, or None."""
+    if isinstance(value, list):   # some versions print every message: the result comes last
+        value = next((m for m in reversed(value) if isinstance(m, dict) and m.get("type") == "result"), None)
+    return value if isinstance(value, dict) else None
+
+
+def _parse_output(raw):
+    """Parse `claude -p --output-format json` stdout into its result dict, or None."""
+    if not raw:
+        return None
+    try:
+        return _result_dict(json.loads(raw))
+    except ValueError:
+        pass
+    decoder, found, fallback, i = json.JSONDecoder(), None, None, 0
+    while i < len(raw):
+        starts = [pos for pos in (raw.find("{", i), raw.find("[", i)) if pos >= 0]
+        if not starts:
+            break
+        pos = min(starts)
+        try:
+            value, end = decoder.raw_decode(raw, pos)
+        except ValueError:
+            i = pos + 1
+            continue
+        cand = _result_dict(value)
+        if cand is not None:
+            if cand.get("type") == "result":
+                found = cand
+            elif cand.get("type") is None and ("subtype" in cand or "is_error" in cand):
+                fallback = cand
+        i = end
+    return found if found is not None else fallback
+
+
 def classify(output_path, errors_path):
     """(status, details) where details has the number of turns and the cost when known."""
     raw, errors = read(output_path).strip(), read(errors_path)
-    try:
-        data = json.loads(raw) if raw else None
-    except ValueError:
-        data = None
-    if isinstance(data, list):   # some versions print every message: the result comes last
-        data = next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
+    data = _parse_output(raw)
     details = {}
     if isinstance(data, dict):
         for key in ("num_turns", "total_cost_usd"):
-            if isinstance(data.get(key), (int, float)) and not isinstance(data.get(key), bool):
-                details[key] = data[key]
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                details[key] = val
         if data.get("subtype") == "success" and not data.get("is_error"):
             return "finished", details
         if data.get("subtype") == "error_max_turns":
             return "max_turns", details
         if data.get("subtype") == "error_max_budget_usd":
             return "max_budget", details
-    result = data.get("result") if isinstance(data, dict) else raw
-    text = ("" if result is None else str(result)) + "\n" + errors
+    if isinstance(data, dict):
+        result = data.get("result")
+        parts = [] if result is None else [str(result)]
+        extra = data.get("errors")
+        if isinstance(extra, list):
+            parts.extend(str(item) for item in extra if item is not None)
+        elif extra is not None:
+            parts.append(str(extra))
+        text = "\n".join(parts + [errors])
+    else:
+        text = raw + "\n" + errors
     for status, pattern in PATTERNS:
-        if re.search(pattern, str(text), re.I):
+        if re.search(pattern, text, re.I):
             return status, details
     if not isinstance(data, dict):
         return "no_output", details
