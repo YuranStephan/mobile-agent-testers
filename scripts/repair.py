@@ -19,6 +19,7 @@ when PUBLIC_PROPOSALS=true (an open-source app), with every typed text left out.
 """
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -116,23 +117,38 @@ def read_rule(path):
         return f"Read(/{resolved.as_posix()})"
 
 
+def _result_dict(value):
+    """Extract the result dict from a decoded JSON object or event list, or None."""
+    if isinstance(value, list):   # some versions print every message: the result comes last
+        value = next((m for m in reversed(value) if isinstance(m, dict) and m.get("type") == "result"), None)
+    return value if isinstance(value, dict) else None
+
+
 def _parse_agent_output(printed):
     """Parse `claude -p --output-format json` stdout into its result dict, or None."""
     raw = (printed or "").strip()
-    output = None
-    if raw:
+    if not raw:
+        return None
+    try:
+        return _result_dict(json.loads(raw))
+    except ValueError:
+        pass
+    decoder, found, i = json.JSONDecoder(), None, 0
+    while i < len(raw):
+        starts = [pos for pos in (raw.find("{", i), raw.find("[", i)) if pos >= 0]
+        if not starts:
+            break
+        pos = min(starts)
         try:
-            output = json.loads(raw)
+            value, end = decoder.raw_decode(raw, pos)
         except ValueError:
-            idx = raw.find("{")
-            if idx >= 0:
-                try:
-                    output = json.loads(raw[idx:])
-                except ValueError:
-                    output = None
-    if isinstance(output, list):   # some versions print every message: the result comes last
-        output = next((m for m in reversed(output) if isinstance(m, dict) and m.get("type") == "result"), None)
-    return output if isinstance(output, dict) else None
+            i = pos + 1
+            continue
+        cand = _result_dict(value)
+        if cand is not None and (cand.get("type") == "result" or "result" in cand):
+            found = cand
+        i = end
+    return found
 
 
 def ask_agent(prompt, env, run, folder, screenshot=None):
@@ -148,7 +164,11 @@ def ask_agent(prompt, env, run, folder, screenshot=None):
     output = _parse_agent_output(printed)
     if output is None:
         return None, {"error": f"the agent printed no result (exit {code})"}
-    return last_json_object(str(output.get("result", ""))), cost_of(output)
+    cost = cost_of(output)
+    if output.get("is_error"):
+        return None, dict(cost, error=f"the agent returned an error (exit {code})")
+    result = output.get("result")
+    return (last_json_object(result) if isinstance(result, str) else None), cost
 
 
 def prompt_for(trace, divergence, screenshot, elements, earlier):
@@ -180,7 +200,7 @@ def repair_trace(trace_path, ecr, env, tools, out, attempts, run, replay_once, f
     printed, earlier = [], []
     for attempt in range(1, attempts + 1):
         outcome, divergences = replay_once(trace_path)
-        first = (divergences or [{}])[0] if isinstance(divergences, list) else {}
+        first = divergences[0] if isinstance(divergences, list) and divergences and isinstance(divergences[0], dict) else {}
         if outcome in ("pass", "known_bug") and not divergences:
             public["attempts"].append({"attempt": attempt, "stop": None, "result": "nothing_to_repair"})
             break
@@ -248,7 +268,9 @@ def line_of(entry):
             continue
         cost = a.get("cost") or {}
         stop = f"stop {SAFE.sub('', str(a['stop'].get('type')))} at step {SAFE.sub('', str(a['stop'].get('stepId')))}"
-        spend = f"agent ${cost.get('price_usd') or 0:.4f}, {cost.get('turns') or 0} turns, {cost.get('tokens_out') or 0} tokens out"
+        raw_price = cost.get("price_usd")
+        price = raw_price if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool) and math.isfinite(raw_price) else 0
+        spend = f"agent ${price:.4f}, {cost.get('turns') or 0} turns, {cost.get('tokens_out') or 0} tokens out"
         after = ""
         if a.get("result") == "accepted":
             after = (f", then {sum(1 for o in a['replaysAfter'] if o == 'pass')} of 3 replays pass, "
