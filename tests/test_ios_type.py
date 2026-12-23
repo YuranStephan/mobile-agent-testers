@@ -2,9 +2,13 @@
 import contextlib
 import importlib.util
 import io
+import os
+import runpy
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ios" / "type.py"
@@ -127,6 +131,25 @@ class IosTypeTests(unittest.TestCase):
             rc = ios_type.type_text("-42", "SIM-1", run=fake_run)
 
         self.assertEqual(rc, 2)
+        self.assertEqual(buf.getvalue().strip(), "failed: axe type failed")
+
+    def test_main_propagates_nonzero_exit_code(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["xcrun", "simctl", "pbcopy"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "pbcopy failed")
+            if cmd[:2] == ["axe", "type"]:
+                return subprocess.CompletedProcess(cmd, 2, "", "axe type failed")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", [str(SCRIPT), "-42"]), \
+                mock.patch.dict(os.environ, {"UDID": "SIM-1"}), \
+                mock.patch.object(subprocess, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                runpy.run_path(str(SCRIPT), run_name="__main__")
+
+        self.assertEqual(ctx.exception.code, 2)
         self.assertEqual(buf.getvalue().strip(), "failed: axe type failed")
 
 

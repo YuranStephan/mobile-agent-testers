@@ -24,4 +24,4 @@ def type_text(text, udid, run=subprocess.run):
 
 
 if __name__ == "__main__":
-    type_text(sys.argv[1], os.environ["UDID"])
+    sys.exit(type_text(sys.argv[1], os.environ["UDID"]))
