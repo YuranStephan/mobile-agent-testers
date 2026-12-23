@@ -1,5 +1,7 @@
 """One screen in other forms: the free rules of the map (layout without texts, a fresh start)
 and the merges Claude proposes on demand (scripts/merge_screens.py), offline."""
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -182,6 +184,40 @@ class ClaudePass(unittest.TestCase):
         run = dashboard.load_run(self.root)
         self.assertEqual(merge_screens.apply([self.root], run, [[self.home, self.tablet]]), 0)
         self.assertTrue(path.is_dir())
+
+    def test_event_list_and_prose_braces_are_parsed(self):
+        result_text = (
+            "Matched {tablet} card with {\"hint\": 1}:\n"
+            + json.dumps({"same": [[self.home, self.tablet]]})
+            + "\nDone {ok}."
+        )
+        events = [
+            {"type": "system", "subtype": "init"},
+            {"type": "result", "subtype": "success", "is_error": False, "result": result_text, "total_cost_usd": 0.04},
+        ]
+        with mock.patch.object(merge_screens.shutil, "which", return_value="claude"), \
+                mock.patch.object(merge_screens.subprocess, "run", return_value=mock.Mock(stdout=json.dumps(events))), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(merge_screens.main([str(self.root)]), 0)
+        notes = json.loads((self.root / "lucia/results/lucia/trace.notes.json").read_text(encoding="utf-8"))
+        self.assertEqual(notes["sameAs"]["02"], {"key": "anna/results/anna", "nn": "02", "by": "claude"})
+
+    def test_is_error_claude_result_returns_nonzero(self):
+        payload = {"type": "result", "is_error": True, "result": json.dumps({"same": [[self.home, self.tablet]]})}
+        with mock.patch.object(merge_screens.shutil, "which", return_value="claude"), \
+                mock.patch.object(merge_screens.subprocess, "run", return_value=mock.Mock(stdout=json.dumps(payload))), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(merge_screens.main([str(self.root)]), 1)
+
+    def test_main_ignores_boolean_and_non_finite_cost(self):
+        for bad_cost in (True, False, float("nan"), float("inf")):
+            with self.subTest(bad_cost=bad_cost):
+                with mock.patch.object(merge_screens, "ask_claude", return_value=([], bad_cost)):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                        rc = merge_screens.main([str(self.root)])
+                self.assertEqual(rc, 0)
+                self.assertNotIn("$", out.getvalue())
 
 
 if __name__ == "__main__":

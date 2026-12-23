@@ -92,6 +92,8 @@ def signatures(folder):
 def run_cost(path):
     """Turns, cost and time of one `claude -p --output-format json` result, or None."""
     out = read(path) if path else None
+    if isinstance(out, list):   # some versions print every message: the result comes last
+        out = next((m for m in reversed(out) if isinstance(m, dict) and m.get("type") == "result"), None)
     if not isinstance(out, dict):
         return None
     return {k: out.get(k) for k in ("num_turns", "total_cost_usd", "duration_ms") if k in out} or None

@@ -15,8 +15,8 @@ The map shows it with "merged by Claude" and a Separate button. Traces never cha
 """
 import argparse
 import json
+import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dashboard  # noqa: E402
+from summarize import claude_result, extract_json_object  # noqa: E402
 
 PROMPT = """Below are the screens an app map shows as separate cards. Testers used the same
 app on different phones and tablets, on Android or iOS, in different languages and text sizes.
@@ -69,9 +70,13 @@ def ask_claude(cards, model):
     out = subprocess.run([exe, "-p", "--tools", "", "--allowedTools", "", "--output-format", "json", "--model", model],
                          input=PROMPT.format(cards="\n".join(cards)), capture_output=True, text=True,
                          encoding="utf-8", errors="replace", timeout=600)
-    answer = json.loads(out.stdout)
-    pairs = json.loads(re.search(r"\{.*\}", answer.get("result", ""), re.S).group(0))["same"]
-    return pairs, answer.get("total_cost_usd")
+    answer = claude_result(json.loads(out.stdout))
+    if answer is None or answer.get("is_error"):
+        raise ValueError("no Claude result")
+    payload = extract_json_object(answer.get("result"), "same")
+    if payload is None:
+        raise ValueError("no merge JSON")
+    return payload["same"], answer.get("total_cost_usd")
 
 
 def apply(roots, run, pairs):
@@ -129,8 +134,10 @@ def main(argv=None):
         print(f"Claude gave no usable answer ({type(e).__name__}): nothing merged.", file=sys.stderr)
         return 1
     n = apply(roots, run, pairs)
-    print(f"{n} merges written to trace.notes.json" + (f", ${cost:.2f}" if isinstance(cost, (int, float)) else "")
-          + ". Open the map to check them: each has a Separate button.")
+    cost_text = (f", ${cost:.2f}"
+                 if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) else "")
+    print(f"{n} merges written to trace.notes.json{cost_text}"
+          ". Open the map to check them: each has a Separate button.")
     return 0
 
 

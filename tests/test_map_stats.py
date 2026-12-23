@@ -183,6 +183,23 @@ class MapStatsSecurityTest(unittest.TestCase):
         self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
         self.assertFalse(out_path.is_symlink())
 
+    def test_run_cost_reads_claude_event_list_format(self):
+        agent_out = self.base / "agent-events.json"
+        events = [
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "message": {"content": []}},
+            {"type": "result", "subtype": "success", "num_turns": 14, "total_cost_usd": 0.42, "duration_ms": 18500},
+        ]
+        agent_out.write_text(json.dumps(events), encoding="utf-8")
+        self.assertEqual(
+            map_stats.run_cost(agent_out),
+            {"num_turns": 14, "total_cost_usd": 0.42, "duration_ms": 18500},
+        )
+
+        no_result = self.base / "no-result.json"
+        no_result.write_text(json.dumps([{"type": "system", "subtype": "init"}]), encoding="utf-8")
+        self.assertIsNone(map_stats.run_cost(no_result))
+
 
 if __name__ == "__main__":
     unittest.main()

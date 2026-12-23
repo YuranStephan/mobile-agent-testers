@@ -17,7 +17,7 @@ actions and score of each persona) and the improvements by area and impact.
 The summary ends with one line that names the tool, and so do the draft issues and
 the Slack or Discord message. SUMMARY_CREDIT=0 removes it everywhere.
 Usage: python3 scripts/summarize.py <collected_run_dir>"""
-import json, math, os, re, shutil, stat, subprocess, sys
+import json, math, os, shutil, stat, subprocess, sys
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -317,6 +317,32 @@ def as_id(x):
         return None
 
 
+def claude_result(data):
+    """The final result dict of `claude -p --output-format json`, or None."""
+    if isinstance(data, list):   # some versions print every message: the result comes last
+        data = next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
+    return data if isinstance(data, dict) else None
+
+
+def extract_json_object(text, key):
+    """The last top-level JSON object in text containing key, or None."""
+    if not isinstance(text, str):
+        return None
+    decoder, found, i = json.JSONDecoder(), None, 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            return found
+        try:
+            value, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        if isinstance(value, dict) and key in value:
+            found = value
+        i = end
+
+
 def group_with_claude(findings):
     """Groups the reports with `claude -p`. None when the CLI is missing or its answer is unusable."""
     exe = shutil.which("claude")
@@ -330,8 +356,13 @@ def group_with_claude(findings):
                               "--model", os.environ.get("SUMMARY_MODEL", "sonnet")],
                              input=PROMPT.format(classes=", ".join(CLASSES), reports=reports),
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
-        text = json.loads(out.stdout).get("result", "")
-        groups = json.loads(re.search(r"\{.*\}", text, re.S).group(0))["groups"]
+        answer = claude_result(json.loads(out.stdout))
+        if answer is None or answer.get("is_error"):
+            raise ValueError("no Claude result")
+        payload = extract_json_object(answer.get("result"), "groups")
+        if payload is None:
+            raise ValueError("no groups JSON")
+        groups = payload["groups"]
     except Exception as e:  # no login, usage limit, timeout, not JSON...
         print(f"Claude grouping skipped ({type(e).__name__}): grouped by the words of the titles", file=sys.stderr)
         return None
