@@ -44,6 +44,27 @@ gh secret set TEST_ACCOUNT --body "E-mail: tester@example.com, password: ..."
 
 The agent reads it from a file and is told never to write the password in its report. The model provider sees it and screenshots may show it, so use an account that exists only for tests, never a real one. Never put a password in `fixtures/`, which is in your repository.
 
+## Past sign-in and first-launch screens (`setup_brief`)
+
+When the screens you want to test sit behind an in-app consent flow, a staging environment toggle, sign-in + OTP or a first-login setup wizard, put a pre-run setup brief in your fixture:
+
+```json
+{
+  "app_id": ["com.example.app"],
+  "setup_brief": "briefs/sign_in.md",
+  "android": {"permissions": ["android.permission.POST_NOTIFICATIONS"]},
+  "ios": {"permissions": ["location"]}
+}
+```
+
+Right after the app opens — and before screen recording, trace logging and the tester's `01.png` start — `scripts/setup_stage.sh` runs a short positioning pass through `scripts/setup_ctl.py` (Android and iOS, with whichever model `model` selects):
+
+- Each `setup_ctl.py` action (`tap`, `tap-type`, `type`, `scroll`, `back`, `enter`, `wait`) acts on the phone and prints the updated accessibility tree (`uiautomator` on Android, `axe describe-ui` on iOS) in one call, with no intermediate PNG screenshots and no accessibility checks.
+- Once the target screen is open, `done` ends the setup pass with `results/<persona>/` still empty: the QA tester starts with a clean context and `01.png` directly on that screen. The public log prints only the step count (`setup: ready (N steps)`).
+- If setup gets stuck before reaching the target screen, it captures **one** diagnostic screenshot (`results/<persona>/setup-blocked.png`, encrypted with the results in CI) and stops the session before spending the tester's turn budget.
+
+[briefs/sign_in.md](../briefs/sign_in.md) handles common consent, `TEST_ACCOUNT` sign-in and post-login modals; copy it to `briefs/<your_app>_setup.md` when your app needs custom setup steps (such as enabling an in-app staging toggle first). Optional repository variables `SETUP_BRIEF` (`none` skips it) and `START_AT` (an extra screen to navigate to after the base setup brief) override or extend it without changing the file.
+
 ## Limits
 
 - Android push notifications are not covered: they go through your own Firebase project.
