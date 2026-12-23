@@ -2,6 +2,7 @@
 screen trees written by hand, no phone."""
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -343,6 +344,55 @@ class Build(unittest.TestCase):
         self.assertEqual(len(skipped), 3)
         self.assertEqual(tracer.left_out(skipped), "keyevent KEYCODE_TAB, draganddrop")
         self.assertEqual(tracer.left_out(["0\tadb\tshell\tinput\tsecret words here"]), "other")   # never a text
+
+    def test_adb_input_text_handles_display_flag_and_shell_quoting(self):
+        quoted_name = shlex.quote("O'Brien")
+        actions, values, skipped = self.actions(
+            "0\tadb\tshell\tinput\t-d\t0\ttext\tBuy%smilk",
+            f"0\tadb\tshell\tinput\ttouchscreen\t-d\t0\ttext\t{quoted_name}",
+            "0\tadb\tshell\tinput\t-d\t0\tkeyboard\ttext\t'it'\\''s%sok'",
+            "0\tadb\tshell\tinput\ttext\t'C:\\tmp\\a'",
+            '0\tadb\tshell\tinput\ttext\t"say \\"hi\\""',
+            "0\tadb\tshell\tinput\ttext\tdon't",
+            "0\tadb\tshell\tinput\t-d\ttext\tfoo",
+        )
+        self.assertEqual(actions, [
+            {"kind": "inputText", "text": {"param": "TEXT_1"}},
+            {"kind": "inputText", "text": {"param": "TEXT_2"}},
+            {"kind": "inputText", "text": {"param": "TEXT_3"}},
+            {"kind": "inputText", "text": {"param": "TEXT_4"}},
+            {"kind": "inputText", "text": {"param": "TEXT_5"}},
+            {"kind": "inputText", "text": {"param": "TEXT_6"}},
+        ])
+        self.assertEqual(values, {
+            "TEXT_1": "Buy milk",
+            "TEXT_2": "O'Brien",
+            "TEXT_3": "it's ok",
+            "TEXT_4": r"C:\tmp\a",
+            "TEXT_5": 'say "hi"',
+            "TEXT_6": "don't",
+        })
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(tracer.text_typed_with_adb(["shell", "input", "-d", "text", "foo"]), "")
+        self.assertEqual(tracer.input_args(["logcat", "input", "tap", "1", "2"]), [])
+        self.assertEqual(tracer.text_typed_with_adb(["logcat", "input", "text", "secret"]), "")
+
+    def test_adb_quoted_typed_text_is_parameterized_when_tapped_on_screen(self):
+        (self.dir / "02.xml").write_text(
+            LOGIN.replace('text="Sign in" resource-id="app:id/submit"', 'text="O\'Brien" resource-id="app:id/submit"'),
+            encoding="utf-8",
+        )
+        quoted = shlex.quote("O'Brien")
+        trace, values, skipped = tracer.build([
+            self.screen,
+            f"0\tadb\tshell\tinput\ttext\t{quoted}",
+            f"0\tscreen\t{self.dir / '02.xml'}\t1080\t2400",
+            "0\tadb\tshell\tinput\ttap\t500\t660",
+        ], PERSONA, "com.example.todo", NOW)
+        self.assertEqual(skipped, [])
+        self.assertEqual(values, {"TEXT_1": "O'Brien"})
+        self.assertEqual(trace["steps"][-1]["action"]["target"], {"text": {"param": "TEXT_1"}})
+        self.assertNotIn("O'Brien", json.dumps(trace))
 
     def test_emptying_a_field_is_a_step_of_the_path(self):
         actions, values, skipped = self.actions(
