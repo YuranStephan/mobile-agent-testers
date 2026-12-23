@@ -117,13 +117,17 @@ def provider_url(raw):
     if not url or any(c.isspace() or ord(c) < 32 for c in url):
         raise SystemExit("codex_agent: invalid llm_base_url")
     parsed = urlsplit(url)
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise SystemExit("codex_agent: do not put credentials in llm_base_url: use the LLM_API_KEY secret")
     if parsed.fragment:
         raise SystemExit("codex_agent: invalid llm_base_url: fragments (#) are not allowed")
     host = (parsed.hostname or "").lower()
     if not host:
         raise SystemExit("codex_agent: invalid llm_base_url: missing host")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise SystemExit("codex_agent: invalid llm_base_url: invalid port")
     local_http = parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1")
     if parsed.scheme != "https" and not local_http:
         raise SystemExit("codex_agent: llm_base_url must use https:// (or http://127.0.0.1 for a local proxy)")
@@ -183,38 +187,54 @@ def rules(commands):
 
 def summary(events, model, stopped, code, errors, seconds):
     """One `claude -p --output-format json`-like result from Codex's events."""
-    turns, last, failure, warning, usage = 0, "", "", "", {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}
+    turns, last, failure, warning = 0, "", "", ""
+    completed, turn_failed = False, False
+    usage = {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0}
     for e in events:
+        if not isinstance(e, dict):
+            continue
         kind, item = e.get("type"), e.get("item") if isinstance(e.get("item"), dict) else {}
         if kind == "item.completed" and item.get("type") in TOOL_ITEMS:
             turns += 1
         elif kind == "item.completed" and item.get("type") == "agent_message":
             last = str(item.get("text") or "")
-        elif kind == "turn.completed" and isinstance(e.get("usage"), dict):
-            u = e["usage"]
+        elif kind == "turn.completed":
+            completed = True
+            u = e.get("usage") if isinstance(e.get("usage"), dict) else {}
             for mine, theirs in (("input_tokens", "input_tokens"), ("cache_read_input_tokens", "cached_input_tokens"),
                                  ("output_tokens", "output_tokens")):
-                if isinstance(u.get(theirs), int):
-                    usage[mine] += u[theirs]
+                val = u.get(theirs)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    usage[mine] += val
         elif kind in ("turn.failed", "error"):   # an `error` may be a retry: it fails the run only with no turn.completed
-            err = e.get("error") if isinstance(e.get("error"), dict) else e
-            message = str(err.get("message") or "")
+            raw_err = e.get("error")
+            if isinstance(raw_err, dict):
+                message = str(raw_err.get("message") or e.get("message") or "")
+            elif isinstance(raw_err, str):
+                message = raw_err or str(e.get("message") or "")
+            else:
+                message = str(e.get("message") or "")
             if kind == "turn.failed":
+                turn_failed = True
                 failure = message or failure
             else:
                 warning = message or warning
     # Codex counts cached tokens inside input_tokens; Claude Code reports them apart
     usage["input_tokens"] = max(usage["input_tokens"] - usage["cache_read_input_tokens"], 0)
-    completed = any(e.get("type") == "turn.completed" for e in events)
     if stopped:
         subtype = "error_max_turns"
-    elif completed and not failure and code == 0:
+    elif completed and not turn_failed and not failure and code == 0:
         subtype = "success"
     else:
         subtype = "error"
+    err_tail = (errors or "")[-2000:]
+    if turn_failed:
+        result_text = failure or warning or err_tail or "Codex turn failed"
+    else:
+        result_text = failure or (warning if not completed else "") or last or err_tail
     name = model or "codex"
     return {"type": "result", "agent": "codex", "subtype": subtype, "is_error": subtype != "success",
-            "num_turns": turns, "duration_ms": int(seconds * 1000), "result": failure or (warning if not completed else "") or last or errors[-2000:],
+            "num_turns": turns, "duration_ms": int(seconds * 1000), "result": result_text,
             "usage": usage,
             "modelUsage": {name: {"inputTokens": usage["input_tokens"], "outputTokens": usage["output_tokens"],
                                   "cacheReadInputTokens": usage["cache_read_input_tokens"]}}}

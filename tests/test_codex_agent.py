@@ -297,17 +297,77 @@ class CodexAgent(unittest.TestCase):
 
     def test_bad_or_unsafe_base_url_stops_cleanly(self):
         for bad in ("http://remote.example.com/v1", "https://user:pw@proxy.example.com/v1",
+                    "https://@proxy.example.com/v1", "https://:@proxy.example.com/v1",
+                    "https://proxy.example.com:abc/v1", "https://proxy.example.com:99999/v1",
                     "file:///etc/passwd", "https://proxy.example.com/v1#frag",
                     "https://proxy.example.com/v1\nevil = 1",
                     "https://my-res.openai.azure.com/openai/deployments/d/chat/completions?api-version=2024-10-21"):
             with self.assertRaises(SystemExit, msg=bad):
                 codex_agent.provider_url(bad)
+        self.assertEqual(codex_agent.provider_url("https://proxy.example.com:8443/v1/"),
+                         ("https://proxy.example.com:8443/v1", {}, False))
         # Missing key when llm_base_url is set (even if a local ChatGPT auth.json exists)
         auth = self.tmp / "auth.json"
         auth.write_text('{"tokens": "local"}')
         out, _ = self.run_agent(LLM_BASE_URL="https://my-res.openai.azure.com/openai/v1", CODEX_AUTH_FILE=str(auth))
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("LLM_API_KEY", out.stderr)
+
+    def test_summary_handles_string_errors_empty_turn_failed_bool_usage_and_non_dict_events(self):
+        for event, expected_status, needle in (
+            ({"type": "turn.failed", "error": "429 Too Many Requests: rate_limit_exceeded"}, "rate_limit", "429 Too Many Requests"),
+            ({"type": "error", "error": "Incorrect API key provided"}, "auth", "Incorrect API key"),
+        ):
+            res = codex_agent.summary([event], "gpt-test", False, 1, "", 0.5)
+            self.assertEqual((res["subtype"], res["is_error"]), ("error", True))
+            self.assertIn(needle, res["result"])
+            output = self.tmp / "agent-output.json"
+            output.write_text(json.dumps(res), encoding="utf-8")
+            self.assertEqual(agent_status.classify(output, self.tmp / "none.txt")[0], expected_status)
+
+        # A turn.failed with no message after an earlier turn.completed must not report success
+        after_ok = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Turn 1 message"}},
+            {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10}},
+            {"type": "turn.failed", "error": {}},
+        ]
+        failed_with_stderr = codex_agent.summary(after_ok, "gpt-test", False, 0, "HTTP 429 too many requests", 1.0)
+        self.assertEqual((failed_with_stderr["subtype"], failed_with_stderr["is_error"]), ("error", True))
+        self.assertIn("HTTP 429", failed_with_stderr["result"])
+        failed_silent = codex_agent.summary(after_ok, "gpt-test", False, 0, "", 1.0)
+        self.assertEqual((failed_silent["subtype"], failed_silent["is_error"]), ("error", True))
+        self.assertEqual(failed_silent["result"], "Codex turn failed")
+
+        # Booleans in usage must not be counted as integer tokens, and non-dict events must be ignored
+        mixed = [
+            None,
+            "not-a-dict",
+            {"type": "turn.completed", "usage": {"input_tokens": True, "cached_input_tokens": False, "output_tokens": True}},
+            {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 5}},
+        ]
+        clean = codex_agent.summary(mixed, "gpt-test", False, 0, "", 1.0)
+        self.assertEqual((clean["subtype"], clean["is_error"]), ("success", False))
+        self.assertEqual(clean["usage"], {"input_tokens": 6, "cache_read_input_tokens": 4, "output_tokens": 5})
+
+    def test_cli_fails_on_message_less_turn_failed_and_preserves_string_error(self):
+        later_fail = "\n".join([
+            ev("item.completed", item={"id": "item_1", "type": "agent_message", "text": "Turn 1 done"}),
+            ev("turn.completed", usage={"input_tokens": 50, "output_tokens": 5}),
+            ev("turn.failed", error={}),
+        ])
+        out, _ = self.run_agent(later_fail, OPENAI_API_KEY="k")
+        self.assertEqual(out.returncode, 1)
+        result = json.loads(out.stdout)
+        self.assertEqual((result["subtype"], result["is_error"]), ("error", True))
+
+        str_err = ev("turn.failed", error="429 Too Many Requests: rate_limit_exceeded") + "\n---\n\n---\n1"
+        out2, _ = self.run_agent(str_err, OPENAI_API_KEY="k")
+        self.assertEqual(out2.returncode, 1)
+        result2 = json.loads(out2.stdout)
+        self.assertIn("429 Too Many Requests", result2["result"])
+        output = self.tmp / "agent-output.json"
+        output.write_text(out2.stdout, encoding="utf-8")
+        self.assertEqual(agent_status.classify(output, self.tmp / "none.txt")[0], "rate_limit")
 
 
 def source(**env):
