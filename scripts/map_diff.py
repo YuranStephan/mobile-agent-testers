@@ -106,25 +106,31 @@ def compare(kept, now):
     """Changes between the screens of a kept map and of a new one (lists of {name, path, signature})."""
     kept_screens = [s for s in kept if isinstance(s, dict)]
     now_screens = [s for s in now if isinstance(s, dict)]
-    left = list(range(len(kept_screens)))
-    out = {"new": [], "changed": [], "not_reached": [], "same": 0}
-    for screen in now_screens:
+    pairs = []
+    for n, screen in enumerate(now_screens):
         mine = _screen_sig(screen)
         my_title = _screen_title(screen)
-        best, score = None, 0.0
-        for i in left:
-            theirs = _screen_sig(kept_screens[i])
+        for i, other in enumerate(kept_screens):
+            theirs = _screen_sig(other)
             s = similarity(mine, theirs)
             # the same non-empty title and one control in common, or no control on either (a text page): the same
             # screen with a few controls changed, even when that is over 40% of a small screen
-            if my_title and my_title == _screen_title(kept_screens[i]) and (mine & theirs or not (mine or theirs)):
+            if my_title and my_title == _screen_title(other) and (mine & theirs or not (mine or theirs)):
                 s = max(s, SAME)
-            if s > score:
-                best, score = i, s
-        if best is None or score < SAME:
+            if s >= SAME:
+                pairs.append((-s, n, i))
+    # the most alike first: a new screen with the title of a kept one must not take it from the screen that is that one
+    match, left = {}, list(range(len(kept_screens)))
+    for _, n, i in sorted(pairs):
+        if n not in match and i in left:
+            match[n] = i
+            left.remove(i)
+    out = {"new": [], "changed": [], "not_reached": [], "same": 0}
+    for n, screen in enumerate(now_screens):
+        if n not in match:
             out["new"].append({"name": screen.get("name"), "path": screen.get("path")})
             continue
-        left.remove(best)
+        mine, best = _screen_sig(screen), match[n]
         was = _screen_sig(kept_screens[best])
         if was == mine:
             out["same"] += 1
