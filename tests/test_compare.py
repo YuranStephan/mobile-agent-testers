@@ -1,5 +1,6 @@
 """scripts/compare.py: the same personas on two versions of an app."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,14 @@ class Compare(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue(out.stdout.startswith("# main vs new-onboarding\n"))
         self.assertIn("| Score main | Score new-onboarding |", out.stdout)
+
+    def test_command_line_writes_utf8_whatever_the_console_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_run(tmp, {"anna": {"issues": [{"title": "\u0632\u0631 Caf\u00e9", "severity": "major"}]}})
+            out = subprocess.run([sys.executable, str(ROOT / "scripts/compare.py"), str(self.a), tmp],
+                                 capture_output=True, env=dict(os.environ, PYTHONIOENCODING="cp1252"))
+        self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
+        self.assertIn("\u0632\u0631 Caf\u00e9", out.stdout.decode("utf-8"))
 
     def test_identical_names_do_not_collide_area_counts(self):
         a = {"anna": {"score": 5, "goal": "no", "actions": 10, "issues": [], "areas": ["onboarding", "trust"]}}
