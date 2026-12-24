@@ -43,6 +43,20 @@ class NextVersion(FakeShop):
             super().tap(x, y)
 
 
+class WithIntro(FakeShop):
+    """The same app with a new first screen, which has the title of the home and its Settings."""
+    SCREENS = dict(FakeShop.SCREENS, intro=("Your tasks", [], ["Start", "Settings"]))
+
+    def restart(self):
+        super().restart()
+        self.stack = ["intro"]
+
+    def tap(self, x, y):
+        super().tap(x, y)
+        if self.taps[-1] == "Start":
+            self.stack.append("signup")
+
+
 def robot_map(app):
     folder = Path(tempfile.mkdtemp())
     crawler = crawl.Crawler(app, folder, APP)
@@ -87,6 +101,13 @@ class MapDiffTest(unittest.TestCase):
         self.assertEqual(line.strip(), "changes: 1 new screens, 3 changed, 3 unchanged, 1 not reached")
         for name in ("Language", "Settings", "notes"):
             self.assertNotIn(name, line)
+
+    def test_a_new_screen_does_not_take_the_kept_screen_of_an_unchanged_one(self):
+        # the robot sees the intro first; the home behind it did not change
+        kept, now = robot_map(FakeShop()), robot_map(WithIntro())
+        changes = map_diff.compare(map_diff.robot_screens(kept), map_diff.robot_screens(now))
+        self.assertEqual([(s["name"], s["path"]) for s in changes["new"]], [("Your tasks", "(launch)")])
+        self.assertEqual((changes["changed"], changes["not_reached"], changes["same"]), ([], [], 7))
 
     def test_an_unreadable_kept_map_never_fails_the_run(self):
         bad = Path(tempfile.mkdtemp()) / "map.json"
