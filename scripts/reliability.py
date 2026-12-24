@@ -29,10 +29,26 @@ RUN_URL = "https://github.com/" + REPO + "/actions/runs/"
 START, END = "<!-- reliability:start -->", "<!-- reliability:end -->"
 
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
-FINISHED = re.compile(r"^([a-z]+): finished \((\d+) turns?, \$([\d.]+)\)")
-FIRST = re.compile(r"^replay: (pass|stopped)(?: at step (\d+) of (\d+) \((\w+))?")
+FINISHED = re.compile(r"^([\w.-]+): finished \((\d+) turns?, \$(\d+(?:\.\d+)?)\)")
+FIRST = re.compile(
+    r"^replay: (pass|stopped)"
+    r"(?: at step (\d+) of (\d+) \((\w+)(?=[,)])"
+    r"| \((\w+)(?=[,)])"
+    r"|(, it took too long))?"
+)
 SERIES = re.compile(r"^replays: ([\w.-]+): (\d+) of (\d+) replays give what the trace recorded(?: \(([^)]*)\))?(.*)")
-STOPS = re.compile(r"(\w+) at step (\w+)")
+STOP_TOKEN = re.compile(r"^(\w+)(?:\s+at step [\w.-]+)?$")
+
+
+def _parse_stops(tail):
+    if "; stops:" not in tail:
+        return []
+    found = set()
+    for part in tail.split("; stops:", 1)[1].split(","):
+        m = STOP_TOKEN.match(part.strip())
+        if m:
+            found.add(m.group(1))
+    return sorted(found)
 
 
 def parse_log(text):
@@ -49,8 +65,9 @@ def parse_log(text):
             continue
         m = FIRST.match(line)
         if m and out["first_replay"] is None:
+            stop = m.group(4) or m.group(5) or ("timeout" if m.group(6) else None)
             out["first_replay"] = {"outcome": m.group(1), "step": int(m.group(2)) if m.group(2) else None,
-                                   "of": int(m.group(3)) if m.group(3) else None, "stop": m.group(4)}
+                                   "of": int(m.group(3)) if m.group(3) else None, "stop": stop}
             continue
         m = SERIES.match(line)
         if m:
@@ -59,17 +76,25 @@ def parse_log(text):
                 n, _, word = part.strip().partition(" ")
                 if n.isdigit():
                     counts[word] += int(n)
-            stops = sorted({s for s, _ in STOPS.findall(m.group(5).split("; stops:", 1)[1])}) if "; stops:" in m.group(5) else []
             out["series"].append({"trace": m.group(1), "given": int(m.group(2)), "of": int(m.group(3)),
-                                  "fail": counts.get("FAIL", 0), "stops": stops})
+                                  "fail": counts.get("FAIL", 0), "stops": _parse_stops(m.group(5))})
     return out
 
 
 def gh(path, raw=False):
-    done = subprocess.run(["gh", "api", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", check=False)
+    try:
+        done = subprocess.run(["gh", "api", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, errors="replace", timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if done.returncode != 0:
         return None
-    return done.stdout if raw else json.loads(done.stdout)
+    if raw:
+        return done.stdout
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        return None
 
 
 def load():
@@ -83,7 +108,7 @@ def save(data):
 def fetch(data, run_ids):
     for rid in run_ids:
         run = gh(f"repos/{REPO}/actions/runs/{rid}")
-        if run is None:
+        if not isinstance(run, dict):
             print(f"{rid}: not readable", file=sys.stderr)
             continue
         jobs = []
@@ -107,10 +132,11 @@ def fetch(data, run_ids):
             if job["conclusion"] == "success":
                 rec.update(parse_log(gh(f"repos/{REPO}/actions/jobs/{job['id']}/logs", raw=True) or ""))
             if rec.get("persona") is None:
-                m = re.match(r"\w+ \((\w+)", name)
+                m = re.match(r"\w+ \(([\w.-]+)", name)
                 rec["persona"] = m.group(1) if m else None
             records.append(rec)
-        data["runs"][str(rid)] = {"created": run["created_at"], "head_sha": run["head_sha"][:7], "conclusion": run["conclusion"], "jobs": records}
+        data["runs"][str(rid)] = {"created": run.get("created_at"), "head_sha": (run.get("head_sha") or "")[:7],
+                                  "conclusion": run.get("conclusion"), "jobs": records}
         print(f"{rid}: {len(records)} device jobs")
 
 
@@ -198,8 +224,9 @@ def table_first(data):
                 if fr["outcome"] == "pass":
                     passed += 1
                 else:
-                    stops[fr["stop"]] += 1
-                    steps.append(f"{fr['step']}/{fr['of']}")
+                    stops[fr.get("stop") or "unknown"] += 1
+                    if fr.get("step") is not None and fr.get("of") is not None:
+                        steps.append(f"{fr['step']}/{fr['of']}")
         stop_text = ", ".join(f"{k} {v}" for k, v in stops.most_common()) or "none"
         rows.append(f"| {g['label']} | {g['app']} | {n} | {passed} ({pct(passed, n)}) | {', '.join(steps) or 'n/a'} | {stop_text} | "
                     f"{money(cost)} for {agents} | {', '.join(link(r) for r in g['runs'])} |")
@@ -231,14 +258,15 @@ def table_repeat(data):
             if g.get("personas"):
                 jobs = [j for j in jobs if j["persona"] in g["personas"]]
             costs = [j["price_usd"] for j in jobs]
-            turns = [j["turns"] for j in jobs]
+            turns = [j["turns"] for j in jobs if j.get("turns") is not None]
             fr = [j["first_replay"] for j in jobs if j.get("first_replay")]
             ok = sum(1 for f in fr if f["outcome"] == "pass")
             if not jobs:
                 continue
+            turns_text = f"{statistics.median(turns):g} ({min(turns)} to {max(turns)})" if turns else "n/a"
             rows.append(f"| {g['label']} | {link(rid)} | {len(jobs)} | {money(sum(costs))} | "
                         f"{money(statistics.median(costs))} ({money(min(costs))} to {money(max(costs))}) | "
-                        f"{statistics.median(turns):g} ({min(turns)} to {max(turns)}) | {f'{ok} of {len(fr)}' if fr else 'not asked'} |")
+                        f"{turns_text} | {f'{ok} of {len(fr)}' if fr else 'not asked'} |")
     return rows
 
 
@@ -248,14 +276,16 @@ def table_cost(data):
         for job in run["jobs"]:
             if job.get("agent") and job.get("price_usd") is not None:
                 costs.append(job["price_usd"])
-                turns.append(job["turns"])
+                if job.get("turns") is not None:
+                    turns.append(job["turns"])
     if not costs:
         return []
     costs.sort()
-    q = statistics.quantiles(costs, n=10)
+    p90 = statistics.quantiles(costs, n=10)[-1] if len(costs) >= 2 else costs[0]
+    median_turns = f"{statistics.median(turns):g}" if turns else "n/a"
     return ["| Agents with a cost line | Median per agent | 90th percentile | Highest | Median turns | Total |",
             "|---|---|---|---|---|---|",
-            f"| {len(costs)} | {money(statistics.median(costs))} | {money(q[-1])} | {money(costs[-1])} | {statistics.median(turns):g} | {money(sum(costs))} |"]
+            f"| {len(costs)} | {money(statistics.median(costs))} | {money(p90)} | {money(costs[-1])} | {median_turns} | {money(sum(costs))} |"]
 
 
 def table_history(data):
@@ -291,10 +321,12 @@ def render(data):
 
 def write_doc(data, check):
     doc = DOC.read_text(encoding="utf-8")
-    if START not in doc or END not in doc:
-        print(f"{DOC.name}: markers missing", file=sys.stderr)
+    start = doc.find(START)
+    end = doc.find(END, start + len(START)) if start != -1 else -1
+    if start == -1 or end == -1:
+        print(f"{DOC.name}: markers missing or out of order", file=sys.stderr)
         return 1
-    new = doc.split(START, 1)[0] + render(data) + doc.split(END, 1)[1]
+    new = doc[:start] + render(data) + doc[end + len(END):]
     if check:
         if new != doc:
             print(f"{DOC.name} does not match {DATA.name}: run python3 scripts/reliability.py render", file=sys.stderr)
