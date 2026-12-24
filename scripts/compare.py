@@ -125,6 +125,8 @@ def render(a, b, names=("A", "B"), dirs=("", "")):
 def main():
     if len(sys.argv) not in (3, 5):
         sys.exit(__doc__)
+    if hasattr(sys.stdout, "reconfigure"):   # Windows writes cp1252 by default: titles in Arabic, Turkish... need UTF-8
+        sys.stdout.reconfigure(encoding="utf-8")
     names = tuple(sys.argv[3:5]) or ("A", "B")
     print(render(load(sys.argv[1]), load(sys.argv[2]), names, tuple(sys.argv[1:3])), end="")
 
