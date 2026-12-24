@@ -249,6 +249,13 @@ class ParsingAndEdgeCases(unittest.TestCase):
             parsed = draft_issues.parse_summary(md)
             self.assertEqual([(p["title"], p["personas"]) for p in parsed], [("Typo on home", ["noah"])])
 
+    def test_a_screenshot_given_as_a_number_names_the_file_the_run_saved(self):
+        for raw in (5, "5", "05", "5.png", "05.png"):
+            self.assertEqual(draft_issues.normalize_screenshot_name(raw), "05.png", raw)
+        self.assertEqual(draft_issues.normalize_screenshot_name(112), "112.png")
+        self.assertEqual(draft_issues.normalize_screenshot_name("setup-blocked"), "setup-blocked.png")
+        self.assertEqual(draft_issues.normalize_screenshot_name("Home.PNG"), "Home.PNG")
+
     def test_path_traversal_in_findings_screenshots_is_sanitized(self):
         with tempfile.TemporaryDirectory() as d:
             run_dir = Path(d)

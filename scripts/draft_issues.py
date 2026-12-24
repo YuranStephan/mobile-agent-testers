@@ -147,6 +147,9 @@ def normalize_screenshot_name(raw):
     text = str(raw or "").strip()
     if not text or any(c in text for c in ("/", "\\", ":")) or text.startswith(".") or ".." in text:
         return ""
+    number = re.fullmatch(r"(\d+)(?:\.png)?", text, re.I)
+    if number:  # the runs save 05.png; triage.cited reads 5 the same way
+        return f"{number[1].zfill(2)}.png"
     return text if Path(text).suffix else f"{text}.png"
 
 
